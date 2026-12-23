@@ -58,6 +58,11 @@ typedef struct {
     bool          dry_run;
     uint32_t      default_delay_ms;
     char          arm_pin[9];     /* digits '1'..'9', empty = no PIN */
+    /* Name of the named loadout last applied from /sdcard/DOLOS.LDO (see
+     * loadout.h), for display only - the loadout's actual settings are already
+     * merged into the fields above. Empty = none / hand-configured. Kept 24 to
+     * match LOADOUT_NAME_MAX. */
+    char          loadout[24];
     uint16_t      usb_vid;        /* 0 = keep Dolos default          */
     uint16_t      usb_pid;
     char          usb_mfr[24];    /* USB manufacturer string         */
@@ -81,6 +86,15 @@ typedef struct {
     uint8_t       msc_partition; /* MBR partition shared by ATTACKMODE STORAGE */
     ui_lock_t     ui_lock;        /* how much of the UI the button may reach   */
     bool          remote_fire;    /* admin default for remote-fire allow (still visible) */
+    /* Show the pre-arm Payload Inspector briefing before the first arm (see
+     * inspect.h). ON by default: a safety tool should show what it is about to
+     * type. Set inspect=off in DOLOS.CFG to keep the old straight-to-ARMED flow. */
+    bool          inspect;
+    /* USB network gadget (CDC-NCM, see usb_net.h). OFF by default and the most
+     * consequential capability on the device: when on, and not in flash mode,
+     * the device presents itself to the host as a network and serves DHCP, with
+     * an on-screen banner and an audit entry. Enabling it is the admin's arm. */
+    bool          allow_net;
 } dolos_config_t;
 
 void config_defaults(dolos_config_t *c);

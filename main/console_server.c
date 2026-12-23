@@ -8,6 +8,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_http_server.h"
+#include "sdkconfig.h"
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+#include "esp_https_server.h"
+#include "console_tls.h"
+#endif
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -575,6 +580,37 @@ static void reg(httpd_handle_t s, const char *uri, httpd_method_t m, esp_err_t (
     httpd_uri_t u = { .uri = uri, .method = m, .handler = fn }; httpd_register_uri_handler(s, &u);
 }
 
+/* Every route, registered on whichever server handle we started (HTTPS or the
+ * HTTP fallback). Kept in one place so the two transports can never drift. */
+static void register_all(httpd_handle_t srv)
+{
+    reg(srv, "/",               HTTP_GET,  h_root);
+    reg(srv, "/api/login",      HTTP_POST, h_login);
+    reg(srv, "/api/logout",     HTTP_POST, h_logout);
+    reg(srv, "/api/extend",     HTTP_POST, h_extend);
+    reg(srv, "/api/settings",      HTTP_GET,  h_settings_get);
+    reg(srv, "/api/settings",      HTTP_POST, h_settings_post);
+    reg(srv, "/api/settings/save", HTTP_POST, h_settings_save);
+    reg(srv, "/api/users",      HTTP_GET,    h_users_get);
+    reg(srv, "/api/users",      HTTP_POST,   h_users_post);
+    reg(srv, "/api/users",      HTTP_DELETE, h_users_delete);
+    reg(srv, "/api/status",     HTTP_GET,  h_status);
+    reg(srv, "/api/payloads",   HTTP_GET,  h_payloads);
+    reg(srv, "/api/payload",    HTTP_GET,  h_payload_get);
+    reg(srv, "/api/payload",    HTTP_PUT,  h_payload_put);
+    reg(srv, "/api/select",     HTTP_POST, h_select);
+    reg(srv, "/api/config",     HTTP_GET,  h_config_get);
+    reg(srv, "/api/config",     HTTP_POST, h_config_post);
+    reg(srv, "/api/audit",      HTTP_GET,  h_audit);
+    reg(srv, "/api/remotefire", HTTP_POST, h_remotefire);
+    reg(srv, "/api/arm",        HTTP_POST, h_arm);
+    reg(srv, "/api/abort",      HTTP_POST, h_abort);
+    reg(srv, "/api/factory_reset", HTTP_POST, h_factory_reset);
+}
+
+static bool g_secure;                 /* true once the console is serving HTTPS */
+bool console_server_is_secure(void) { return g_secure; }
+
 const char *console_admin_password(void) { return g_admin_pass; }
 
 bool console_server_start(const char *admin_user, const char *admin_pass, bool remote_fire_default)
@@ -598,45 +634,52 @@ bool console_server_start(const char *admin_user, const char *admin_pass, bool r
         users_save();
     }
 
-    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 24; cfg.lru_purge_enable = true; cfg.stack_size = 8192;
-    httpd_handle_t srv = NULL;
     /* Idempotent, for the same reason the Wi-Fi bring-up is: starting a second
      * server on the same port fails, and re-running auth_init() would throw
      * away every account. Being asked twice must be harmless. */
     static bool started;
     if (started) return true;
-    if (httpd_start(&srv, &cfg) != ESP_OK) { ESP_LOGE(TAG, "httpd start failed"); return false; }
-    started = true;
 
-    reg(srv, "/",               HTTP_GET,  h_root);
-    reg(srv, "/api/login",      HTTP_POST, h_login);
-    reg(srv, "/api/logout",     HTTP_POST, h_logout);
-    reg(srv, "/api/extend",     HTTP_POST, h_extend);
-    reg(srv, "/api/settings",      HTTP_GET,  h_settings_get);
-    reg(srv, "/api/settings",      HTTP_POST, h_settings_post);
-    reg(srv, "/api/settings/save", HTTP_POST, h_settings_save);
-    reg(srv, "/api/users",      HTTP_GET,    h_users_get);
-    reg(srv, "/api/users",      HTTP_POST,   h_users_post);
-    reg(srv, "/api/users",      HTTP_DELETE, h_users_delete);
-    reg(srv, "/api/status",     HTTP_GET,  h_status);
-    reg(srv, "/api/payloads",   HTTP_GET,  h_payloads);
-    reg(srv, "/api/payload",    HTTP_GET,  h_payload_get);
-    reg(srv, "/api/payload",    HTTP_PUT,  h_payload_put);
-    reg(srv, "/api/select",     HTTP_POST, h_select);
-    reg(srv, "/api/config",     HTTP_GET,  h_config_get);
-    reg(srv, "/api/config",     HTTP_POST, h_config_post);
-    reg(srv, "/api/audit",      HTTP_GET,  h_audit);
-    reg(srv, "/api/remotefire", HTTP_POST, h_remotefire);
-    reg(srv, "/api/arm",        HTTP_POST, h_arm);
-    reg(srv, "/api/abort",      HTTP_POST, h_abort);
-    reg(srv, "/api/factory_reset", HTTP_POST, h_factory_reset);
+    httpd_handle_t srv = NULL;
+    bool secure = false;
+
+#if CONFIG_ESP_HTTPS_SERVER_ENABLE
+    /* Try HTTPS first. The cert/key are heap buffers that outlive this function
+     * on purpose - the TLS stack references them for the server's lifetime, and
+     * the server runs until reboot, so they are intentionally never freed. */
+    char *crt = NULL, *key = NULL; size_t crt_len = 0, key_len = 0;
+    if (console_tls_ensure(&crt, &crt_len, &key, &key_len)) {
+        httpd_ssl_config_t sc = HTTPD_SSL_CONFIG_DEFAULT();
+        sc.servercert = (const uint8_t *)crt; sc.servercert_len = crt_len;
+        sc.prvtkey_pem = (const uint8_t *)key; sc.prvtkey_len = key_len;
+        sc.httpd.max_uri_handlers = 24;
+        sc.httpd.lru_purge_enable = true;
+        sc.httpd.stack_size = 10240;          /* TLS handshake needs more stack */
+        esp_err_t e = httpd_ssl_start(&srv, &sc);
+        if (e == ESP_OK) secure = true;
+        else { ESP_LOGE(TAG, "httpd_ssl_start failed (%d) - falling back to HTTP", e); srv = NULL; }
+    }
+#endif
+
+    /* Plain HTTP, either because HTTPS is compiled out, or as the reachability
+     * fallback when the TLS server could not start. The device must never end up
+     * with no console at all. */
+    if (!srv) {
+        httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+        cfg.max_uri_handlers = 24; cfg.lru_purge_enable = true; cfg.stack_size = 8192;
+        if (httpd_start(&srv, &cfg) != ESP_OK) { ESP_LOGE(TAG, "httpd start failed"); return false; }
+    }
+
+    g_secure = secure;
+    started = true;
+    register_all(srv);
 
     /* The password is NOT logged. Logs are teed to /sdcard/DOLOS_BOOT.LOG, and
      * a card is readable on any laptop - printing the console password there
      * would undo exactly the protection that keeps it out of DOLOS.CFG. It is
      * shown on the device's own screen instead, where seeing it requires
      * holding the device. */
-    ESP_LOGI(TAG, "console up. admin user='%s' (password is shown on the device screen)", au);
+    ESP_LOGI(TAG, "console up over %s. admin user='%s' (password is shown on the device screen)",
+             secure ? "HTTPS" : "HTTP", au);
     return true;
 }

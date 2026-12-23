@@ -111,3 +111,13 @@ CONFIG_ESP_COREDUMP_STACK_SIZE=1280
 # on every boot, and the device stopped booting at all. A measurement that
 # bricks the thing it measures is worse than no measurement.
 # CONFIG_HEAP_POISONING_COMPREHENSIVE is not set
+
+# HTTPS console: self-signed cert generated on-device, HTTP fallback.
+CONFIG_ESP_HTTPS_SERVER_ENABLE=y
+
+# USB network gadget (P1): NCM = native on Windows 10+/macOS/Linux, no driver.
+CONFIG_TINYUSB_NET_MODE_NCM=y
+CONFIG_TINYUSB_NCM_OUT_NTB_BUFFS_COUNT=3
+CONFIG_TINYUSB_NCM_IN_NTB_BUFFS_COUNT=3
+CONFIG_TINYUSB_NCM_OUT_NTB_BUFF_MAX_SIZE=3200
+CONFIG_TINYUSB_NCM_IN_NTB_BUFF_MAX_SIZE=3200

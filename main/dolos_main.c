@@ -37,6 +37,8 @@
 #include "dconfig.h"
 #include "layout.h"
 #include "lint.h"
+#include "inspect.h"
+#include "loadout.h"
 #include "dscript.h"
 #include "unicode.h"   /* os_name */
 #include "menu.h"
@@ -48,6 +50,9 @@
 #include "console_server.h"
 #include "console_bridge.h"
 #include "usb_msc.h"
+#include "usb_net.h"
+#include "payload_crypt.h"
+#include "plfmt.h"
 
 /* set by a payload waiting on WAIT_FOR_BUTTON_PRESS (see payload.c) */
 extern volatile bool g_wait_button;
@@ -57,6 +62,9 @@ static const char *TAG = "dolos";
 
 #define HOLD_MS       1200u
 #define ARMED_TMO_MS  8000u
+/* The Inspector briefing is for reading, so it gets longer than ARMED before it
+ * falls back to SAFE; it types nothing, so there is no rush and no risk. */
+#define INSPECT_TMO_MS 30000u
 #define PIN_TMO_MS    15000u
 #define COUNTDOWN_MS  3000u
 /* 32, not 16: the test set alone is 17 files and a real engagement card holds
@@ -76,6 +84,12 @@ static dolos_config_t s_cfg;
 
 static char  s_names[MAX_PAYLOADS][64];
 static int   s_npayloads, s_sel;
+/* Named mission profiles from /sdcard/DOLOS.LDO (see loadout.h). s_cur_loadout
+ * is the index last applied, or -1 for none. The menu's LOADOUT item cycles
+ * through these; the actual settings are merged into s_cfg on apply. */
+static loadout_t s_loadouts[LOADOUT_MAX];
+static int   s_nloadouts;
+static int   s_cur_loadout = -1;
 /* 6 KB was not a limit anyone had chosen; it was just the size of an array, and
  * a bigger file was read up to it and NUL-terminated mid-line without a word.
  *
@@ -94,6 +108,9 @@ static const char *s_payload_name = "demo";
 static int   s_total_lines, s_cur_line, s_last_lines;
 /* Payload validation: a payload with errors cannot be armed (see lint.h). */
 static int          s_lint_problems;
+/* The pre-arm briefing for the current selection (see inspect.h), computed
+ * alongside the lint in load_selected() and shown on DUI_INSPECT. */
+static payload_summary_t s_summary;
 static ducky_lint_t s_lint_first;
 static volatile bool s_abort, s_run_done;
 static uint32_t s_run_count;
@@ -108,6 +125,7 @@ static volatile bool     g_remote_fire_enabled;
 static volatile int      g_remote_req;      /* 0 none, 1 arm, 2 abort */
 static bool              g_wifi_up;
 static bool              g_console_up;
+static bool              g_console_secure;   /* console came up over HTTPS */
 /* Once someone has logged in, the admin password has done its job and should
  * not keep sitting on a screen anyone can pick up and read. Persisted, so it
  * stays hidden across reboots; HOLD on the console screen reveals it again,
@@ -160,6 +178,7 @@ static void heap_checkpoint(const char *stage);
 static bool sd_mount(void);
 static void scan_payloads(void);
 static bool config_read_file(dolos_config_t *c);
+static void loadouts_read_file(void);
 
 /* Notice a card that was inserted AFTER boot.
  *
@@ -176,6 +195,7 @@ static void sd_hotplug_check(void)
     s_sd_ok = true;
     ESP_LOGW(TAG, "SD card inserted - reading it now");
     config_read_file(&s_cfg);
+    loadouts_read_file();
     usb_hid_set_speed(speed_key_delay_ms(s_cfg.speed));
     scan_payloads();
     load_selected();
@@ -367,8 +387,51 @@ static void load_selected(void)
                 s_lint_problems = 1;      /* blocks arming, and says why */
                 return;
             }
-            if (n > 0) { s_payload_buf[n] = 0; s_payload = s_payload_buf;
-                         s_payload_name = s_names[s_sel]; }
+            if (n > 0) {
+                /* Transparent decryption: if the file starts with the DLOSENC1
+                 * magic, decrypt in-place before the script engine sees it.
+                 * Plaintext is always shorter than the blob (by PLFMT_OVERHEAD),
+                 * so the buffer is never overrun. */
+                if (plfmt_is_encrypted((const uint8_t *)s_payload_buf, (size_t)n)) {
+                    if (payload_crypt_ready()) {
+                        size_t pt_len = 0;
+                        /* Decrypt into the same buffer — ct is consumed before
+                         * pt is written to each position (GCM is a stream). */
+                        if (payload_decrypt((const uint8_t *)s_payload_buf, (size_t)n,
+                                            (uint8_t *)s_payload_buf, &pt_len)) {
+                            n = (int)pt_len;
+                            ESP_LOGI(TAG, "payload '%s' decrypted (%d bytes)", s_names[s_sel], n);
+                        } else {
+                            ESP_LOGE(TAG, "payload '%s' decryption FAILED (tampered or wrong key)",
+                                     s_names[s_sel]);
+                            s_payload = "REM decryption failed - tampered or wrong device\n";
+                            s_payload_name = s_names[s_sel];
+                            s_total_lines = 1;
+                            memset(&s_lint_first, 0, sizeof(s_lint_first));
+                            s_lint_first.line = 1;
+                            snprintf(s_lint_first.msg, sizeof(s_lint_first.msg),
+                                     "decryption failed");
+                            s_lint_problems = 1;
+                            return;
+                        }
+                    } else {
+                        ESP_LOGE(TAG, "payload '%s' is encrypted but no key available",
+                                 s_names[s_sel]);
+                        s_payload = "REM encrypted payload - no key on this device\n";
+                        s_payload_name = s_names[s_sel];
+                        s_total_lines = 1;
+                        memset(&s_lint_first, 0, sizeof(s_lint_first));
+                        s_lint_first.line = 1;
+                        snprintf(s_lint_first.msg, sizeof(s_lint_first.msg),
+                                 "no encryption key");
+                        s_lint_problems = 1;
+                        return;
+                    }
+                }
+                s_payload_buf[n] = 0;
+                s_payload = s_payload_buf;
+                s_payload_name = s_names[s_sel];
+            }
             heap_checkpoint("payload_read");
         }
     } else {
@@ -385,6 +448,12 @@ static void load_selected(void)
         ESP_LOGW(TAG, "linting '%s' (%d lines) took %lums",
                  s_payload_name, s_total_lines, (unsigned long)lint_ms);
     heap_checkpoint("lint_end");
+    /* The pre-arm briefing, computed once here beside the lint (same guard, same
+     * "never while a run is live" rule). It is a static read of the text, so it
+     * is bounded like the lint and cannot be lengthened by a runaway loop. */
+    payload_inspect(s_payload, s_cfg.layout, s_cfg.os, s_cfg.speed,
+                    s_cfg.default_delay_ms, &s_summary);
+    heap_checkpoint("inspect_end");
     s_checked_sel = s_sel;
     if (s_lint_problems > 0)
         ESP_LOGW(TAG, "payload '%s' has %d problem(s); first at line %d: %s (arming blocked)",
@@ -499,6 +568,49 @@ static void audit_write(bool aborted)
     fclose(fp);
 }
 
+/* ---- P1 USB network gadget: bring the link to match the admin gate --------
+ *
+ * The capability flag s_cfg.allow_net is the admin's decision; this makes the
+ * actual link follow it. The link never comes up in flash mode (HID never
+ * started, and a device that cannot type should not quietly start a network
+ * either) and every transition is written to the audit log, so arming the most
+ * consequential capability on the device is never silent. Called at boot and
+ * whenever the menu toggle changes. */
+static void net_audit(const char *ev)
+{
+    if (!s_sd_ok || usb_msc_exposed()) return;   /* host holds the card: skip */
+    FILE *fp = fopen("/sdcard/DOLOS_AUDIT.LOG", "a");
+    if (!fp) return;
+    fprintf(fp, "up_ms=%lu event=%s gateway=%s\n",
+            (unsigned long)now_ms(), ev, usb_net_gateway_ip());
+    fclose(fp);
+}
+
+/* An image swap changes what the host would be handed next time storage is
+ * exposed, so it belongs in the engagement log too. */
+static void net_audit_storage(int part)
+{
+    if (!s_sd_ok || usb_msc_exposed()) return;
+    FILE *fp = fopen("/sdcard/DOLOS_AUDIT.LOG", "a");
+    if (!fp) return;
+    fprintf(fp, "up_ms=%lu event=storage_image_selected partition=%d\n",
+            (unsigned long)now_ms(), part);
+    fclose(fp);
+}
+
+static void net_sync(void)
+{
+    if (!usb_net_available()) return;
+    /* Never arm on a safe boot: a device that just crashed drops its optional
+     * subsystems (like the HTTP console), and a network is the most optional of
+     * all. It also never arms in flash mode (HID never started). */
+    bool want = s_cfg.allow_net && !s_flash_mode && !g_safe_boot;
+    bool have = usb_net_is_active();
+    if (want == have) return;
+    if (want) { if (usb_net_activate())   { net_audit("usb_network_armed");    ESP_LOGW(TAG, "USB NETWORK ARMED (admin allow_net)"); } }
+    else      { usb_net_deactivate();       net_audit("usb_network_disarmed"); ESP_LOGW(TAG, "USB NETWORK DISARMED"); }
+}
+
 /* ---- button: gestures come from the host-tested recognizer in button.h ---- */
 #define DOUBLE_MS 320u
 static btn_state_t s_btn;
@@ -532,6 +644,54 @@ static bool config_read_file(dolos_config_t *c)
                       "point were NOT loaded", (unsigned)(sizeof(cbuf) - 1));
     if (n > 0) config_parse(cbuf, c);
     return n > 0;
+}
+
+/* Read /sdcard/DOLOS.LDO into the loadout registry. Same read discipline as the
+ * config file: a short read is reported, not guessed at. Resolves s_cur_loadout
+ * from the saved loadout name so the menu shows the same one after a reboot. */
+static void loadouts_read_file(void)
+{
+    s_nloadouts = 0;
+    s_cur_loadout = -1;
+    FILE *fp = fopen("/sdcard/DOLOS.LDO", "r");
+    if (!fp) return;                       /* no profiles file: feature dormant */
+    static char lbuf[CONFIG_TEXT_MAX];
+    size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, fp);
+    int extra = fgetc(fp);
+    fclose(fp);
+    lbuf[n] = 0;
+    if (extra != EOF)
+        ESP_LOGE(TAG, "DOLOS.LDO is larger than %u bytes - loadouts past that "
+                      "point were NOT loaded", (unsigned)(sizeof(lbuf) - 1));
+    if (n == 0) return;
+    s_nloadouts = loadout_parse(lbuf, s_loadouts, LOADOUT_MAX);
+    for (int i = 0; i < s_nloadouts; i++)
+        if (s_cfg.loadout[0] && strcmp(s_loadouts[i].name, s_cfg.loadout) == 0) {
+            s_cur_loadout = i; break;
+        }
+    ESP_LOGI(TAG, "found %d loadout(s) in DOLOS.LDO", s_nloadouts);
+}
+
+/* Cycle to the next named loadout and apply it: merge its settings over the
+ * live config and, if it names a payload present on the card, select it. The
+ * caller runs config_apply_live() afterwards, which re-lints the (possibly new)
+ * payload against the (possibly new) layout/OS. Does nothing with no loadouts. */
+static void apply_next_loadout(void)
+{
+    if (s_nloadouts <= 0) return;
+    s_cur_loadout = (s_cur_loadout + 1) % s_nloadouts;
+    const loadout_t *lo = &s_loadouts[s_cur_loadout];
+    lock();
+    loadout_apply(lo, &s_cfg);
+    if (lo->has_payload && lo->payload[0]) {
+        for (int i = 0; i < s_npayloads; i++)
+            if (strcmp(s_names[i], lo->payload) == 0) { select_payload(i); break; }
+        /* A named payload that is not on the card is left as a no-op: the
+         * loadout's other settings still apply, and the screen keeps showing
+         * whatever payload was selected. Honest over clever. */
+    }
+    unlock();
+    ESP_LOGW(TAG, "loadout -> '%s'", s_cfg.loadout);
 }
 
 static bool config_save(void)
@@ -635,7 +795,8 @@ static const char *mode_str(dui_mode_t m)
 {
     switch (m) { case DUI_SAFE: return "SAFE"; case DUI_PINENTRY: return "PIN";
                  case DUI_ARMED: return "ARMED"; case DUI_COUNTDOWN: return "FIRING";
-                 case DUI_RUNNING: return "RUNNING"; default: return "SENT"; }
+                 case DUI_RUNNING: return "RUNNING"; case DUI_INSPECT: return "INSPECT";
+                 default: return "SENT"; }
 }
 static bool safe_name(const char *n)
 {
@@ -856,6 +1017,7 @@ bool bridge_set_config(const char *text)
 
     config_defaults(&s_cfg);
     config_read_file(&s_cfg);
+    loadouts_read_file();
     /* the file wins only if it actually set one */
     if (!s_cfg.wifi_pass[0])  snprintf(s_cfg.wifi_pass,  sizeof(s_cfg.wifi_pass),  "%s", keep_wifi);
     if (!s_cfg.admin_pass[0]) snprintf(s_cfg.admin_pass, sizeof(s_cfg.admin_pass), "%s", keep_admin);
@@ -1006,17 +1168,42 @@ static void ui_task(void *arg)
                 if (s_confirm != MENU_ACT_NONE) {
                     a = s_confirm;               /* the second, deliberate hold */
                     s_confirm = MENU_ACT_NONE;
+                } else if (s_menu_sel == MENU_LOADOUT) {
+                    /* The pure menu model can't own the SD loadout list, so the
+                     * device cycles+applies it here; the trailing block then
+                     * runs config_apply_live() to make it live and mark dirty. */
+                    apply_next_loadout();
+                    a = MENU_ACT_NONE;
+                } else if (s_menu_sel == MENU_IMAGE) {
+                    /* Image swap is runtime MSC state the pure menu can't own.
+                     * Cycle to the next usable partition - but never while the
+                     * host holds the drive (usb_msc_next refuses, returns 0),
+                     * so the operator must eject first. The selection is mirrored
+                     * into the config so it shows and is saved. */
+                    if (usb_msc_exposed()) {
+                        ESP_LOGW(TAG, "image swap refused: eject the drive on the host first");
+                    } else {
+                        int np = usb_msc_next();
+                        if (np) { s_cfg.msc_partition = (uint8_t)np; net_audit_storage(np); }
+                    }
+                    a = MENU_ACT_NONE;
                 } else {
                     a = menu_activate(&s_cfg, (menu_item_t)s_menu_sel);
-                    if (a == MENU_ACT_FACTORY || a == MENU_ACT_NEW_CREDS) {
+                    if (a == MENU_ACT_FACTORY || a == MENU_ACT_NEW_CREDS || a == MENU_ACT_ENCRYPT) {
                         s_confirm = a;
-                        s_confirm_t1 = (a == MENU_ACT_FACTORY) ? "FACTORY RESET" : "NEW CREDENTIALS";
-                        s_confirm_t2 = (a == MENU_ACT_FACTORY)
-                                       ? "ERASES SETTINGS AND THE WI-FI KEY"
-                                       : "CHANGES THE WI-FI KEY - YOU WILL BE";
-                        s_confirm_t3 = (a == MENU_ACT_FACTORY)
-                                       ? "HOLD AGAIN TO CONFIRM - TAP CANCELS"
-                                       : "SIGNED OUT. HOLD AGAIN - TAP CANCELS";
+                        if (a == MENU_ACT_ENCRYPT) {
+                            s_confirm_t1 = "ENCRYPT CARD";
+                            s_confirm_t2 = "ENCRYPTS ALL PLAINTEXT PAYLOADS";
+                            s_confirm_t3 = "HOLD AGAIN TO CONFIRM - TAP CANCELS";
+                        } else {
+                            s_confirm_t1 = (a == MENU_ACT_FACTORY) ? "FACTORY RESET" : "NEW CREDENTIALS";
+                            s_confirm_t2 = (a == MENU_ACT_FACTORY)
+                                           ? "ERASES SETTINGS AND THE WI-FI KEY"
+                                           : "CHANGES THE WI-FI KEY - YOU WILL BE";
+                            s_confirm_t3 = (a == MENU_ACT_FACTORY)
+                                           ? "HOLD AGAIN TO CONFIRM - TAP CANCELS"
+                                           : "SIGNED OUT. HOLD AGAIN - TAP CANCELS";
+                        }
                         a = MENU_ACT_NONE;       /* not this time */
                         just_armed = true;       /* and nothing was changed */
                     }
@@ -1059,9 +1246,121 @@ static void ui_task(void *arg)
                     ESP_LOGW(TAG, "console credentials cleared - restarting to mint new ones");
                     esp_restart();
                 }
+                else if (a == MENU_ACT_ENCRYPT) {
+                    /* Walk every .txt payload on the SD card: skip ones that are
+                     * already encrypted (DLOSENC1 magic); encrypt the rest in-place
+                     * using the device key. The bounce buffer avoids PSRAM+DMA. */
+                    if (!payload_crypt_ready()) {
+                        ESP_LOGE(TAG, "encrypt refused: no key (init failed?)");
+                    } else if (usb_msc_exposed()) {
+                        ESP_LOGW(TAG, "encrypt refused: eject the drive first");
+                    } else {
+                        if (cv) {
+                            dui_render_notice(cv, "ENCRYPTING",
+                                              "ENCRYPTING ALL PAYLOADS", "PLEASE WAIT...");
+                            display_flush();
+                        }
+                        int enc = 0, skip = 0, fail = 0;
+                        DIR *d = opendir("/sdcard");
+                        if (d) {
+                            struct dirent *de;
+                            while ((de = readdir(d)) != NULL) {
+                                size_t nl = strlen(de->d_name);
+                                if (nl < 5) continue;
+                                /* only .txt and .dd */
+                                bool txt = (strcasecmp(de->d_name + nl - 4, ".txt") == 0);
+                                bool dd  = (nl > 3 && strcasecmp(de->d_name + nl - 3, ".dd") == 0);
+                                if (!txt && !dd) continue;
+                                /* skip special files */
+                                if (strcasecmp(de->d_name, "DOLOS.CFG") == 0) continue;
+                                if (strcasecmp(de->d_name, "DOLOS.LDO") == 0) continue;
+                                if (strncasecmp(de->d_name, "DOLOS_AUDIT", 11) == 0) continue;
+
+                                char path[280];
+                                snprintf(path, sizeof(path), "/sdcard/%s", de->d_name);
+
+                                /* Read the file into a local bounce */
+                                FILE *fp = fopen(path, "rb");
+                                if (!fp) { fail++; continue; }
+                                fseek(fp, 0, SEEK_END);
+                                long sz = ftell(fp);
+                                fseek(fp, 0, SEEK_SET);
+                                if (sz <= 0 || sz > 128 * 1024) { fclose(fp); skip++; continue; }
+                                size_t fsz = (size_t)sz;
+
+                                /* Check if already encrypted */
+                                uint8_t hdr[PLFMT_MAGIC_LEN];
+                                if (fread(hdr, 1, PLFMT_MAGIC_LEN, fp) == PLFMT_MAGIC_LEN
+                                    && plfmt_is_encrypted(hdr, PLFMT_MAGIC_LEN)) {
+                                    fclose(fp); skip++; continue;
+                                }
+                                fseek(fp, 0, SEEK_SET);
+
+                                /* Read whole file into internal bounce */
+                                uint8_t *plain = malloc(fsz);
+                                uint8_t *enc_buf = malloc(fsz + PLFMT_OVERHEAD);
+                                if (!plain || !enc_buf) {
+                                    free(plain); free(enc_buf); fclose(fp); fail++; continue;
+                                }
+                                /* Read through small internal chunk to avoid PSRAM/DMA issues */
+                                static uint8_t fbounce[1024];
+                                size_t total = 0;
+                                while (total < fsz) {
+                                    size_t chunk = fsz - total;
+                                    if (chunk > sizeof(fbounce)) chunk = sizeof(fbounce);
+                                    size_t r = fread(fbounce, 1, chunk, fp);
+                                    if (r == 0) break;
+                                    memcpy(plain + total, fbounce, r);
+                                    total += r;
+                                }
+                                fclose(fp);
+                                if (total != fsz) { free(plain); free(enc_buf); fail++; continue; }
+
+                                /* Encrypt */
+                                size_t out_len = 0;
+                                if (!payload_encrypt(plain, fsz, enc_buf, &out_len)) {
+                                    free(plain); free(enc_buf); fail++; continue;
+                                }
+                                free(plain);
+
+                                /* Overwrite the file */
+                                fp = fopen(path, "wb");
+                                if (fp) {
+                                    /* Write in chunks to avoid DMA issues */
+                                    size_t written = 0;
+                                    while (written < out_len) {
+                                        size_t chunk = out_len - written;
+                                        if (chunk > sizeof(fbounce)) chunk = sizeof(fbounce);
+                                        memcpy(fbounce, enc_buf + written, chunk);
+                                        fwrite(fbounce, 1, chunk, fp);
+                                        written += chunk;
+                                    }
+                                    fclose(fp);
+                                    enc++;
+                                    ESP_LOGI(TAG, "encrypted '%s' (%zu -> %zu bytes)",
+                                             de->d_name, fsz, out_len);
+                                } else { fail++; }
+                                free(enc_buf);
+                            }
+                            closedir(d);
+                        }
+                        ESP_LOGW(TAG, "card encryption done: %d encrypted, %d skipped, %d failed",
+                                 enc, skip, fail);
+                        if (cv) {
+                            char line2[40];
+                            snprintf(line2, sizeof(line2), "%d ENCRYPTED  %d SKIPPED", enc, skip);
+                            dui_render_notice(cv, "ENCRYPTION DONE", line2,
+                                              fail ? "SOME FILES FAILED" : "ALL PAYLOADS SECURED");
+                            display_flush();
+                            vTaskDelay(pdMS_TO_TICKS(2000));
+                        }
+                        /* Reload so the decrypted form is in the buffer */
+                        load_selected();
+                    }
+                }
                 /* Arming a confirmation changed no setting, so it must not mark
                  * the config dirty or re-apply anything. */
-                else if (!just_armed) { s_cfg_dirty = true; lock(); config_apply_live(); unlock(); }
+                else if (!just_armed) { s_cfg_dirty = true; lock(); config_apply_live(); unlock(); net_sync(); }
             }
             break;
         }
@@ -1094,9 +1393,24 @@ static void ui_task(void *arg)
             else if (e == BTN_HOLD && !s_flash_mode) {
                 lock(); ensure_checked(); unlock();
                 if (s_lint_problems != 0) break;      /* the screen says why */
+                /* The briefing comes first (unless turned off): you see what the
+                 * payload will do before you commit to arming it. A hold there
+                 * proceeds exactly as this used to; a tap returns to SAFE. */
+                if (s_cfg.inspect)    { s_mode = DUI_INSPECT; stage_ms = t; }
+                else if (s_cfg.arm_pin[0]) { s_mode = DUI_PINENTRY; s_pin_pos = 0; s_pin_cur = 1; stage_ms = t; }
+                else                  { s_mode = DUI_ARMED; stage_ms = t; }
+            }
+            break;
+        case DUI_INSPECT:
+            /* Pre-arm briefing. It types nothing; a hold proceeds to the arm
+             * step (PIN or ARMED), a tap goes back to SAFE, and it falls back to
+             * SAFE on its own after a while. */
+            if (e == BTN_TAP) { s_mode = DUI_SAFE; }
+            else if (e == BTN_HOLD) {
                 if (s_cfg.arm_pin[0]) { s_mode = DUI_PINENTRY; s_pin_pos = 0; s_pin_cur = 1; stage_ms = t; }
                 else                  { s_mode = DUI_ARMED; stage_ms = t; }
             }
+            else if (t - stage_ms > INSPECT_TMO_MS) { s_mode = DUI_SAFE; }
             break;
         case DUI_PINENTRY:
             /* A fast tap arrives as BTN_DOUBLE, and this used to ignore it
@@ -1203,6 +1517,9 @@ static void ui_task(void *arg)
         st.safe_boot = g_safe_boot;
         st.degraded = (g_crashes > 0);
         st.console_up = g_console_up;
+        st.console_secure = g_console_secure;
+        st.net_active = usb_net_is_active();
+        st.net_ip = usb_net_is_active() ? usb_net_gateway_ip() : NULL;
         /* Hide the console password once it has been used. This assignment was
          * missing, so the flag was permanently false and the password stayed on
          * screen no matter how many times someone logged in. */
@@ -1216,6 +1533,7 @@ static void ui_task(void *arg)
         st.lint_problems = s_lint_problems;
         st.lint_line = s_lint_first.line;
         st.lint_msg = s_lint_first.msg[0] ? s_lint_first.msg : NULL;
+        st.summary = &s_summary;
         st.admin_pw = g_wifi_up ? (g_admin_pw_show[0] ? g_admin_pw_show : s_cfg.admin_pass) : NULL;
         st.countdown = 3 - (int)((t - stage_ms) / 1000);
         if (st.countdown < 1) st.countdown = 1;
@@ -1426,6 +1744,7 @@ static bool wifi_bring_up(void)
     if (!g_console_up && g_crashes == 0) {
         if (console_server_start(s_cfg.admin_user, s_cfg.admin_pass, s_cfg.remote_fire)) {
             g_console_up = true;
+            g_console_secure = console_server_is_secure();
             if (!s_cfg.admin_pass[0])
                 strncpy(g_admin_pw_show, console_admin_password(), sizeof(g_admin_pw_show) - 1);
         }
@@ -1589,6 +1908,7 @@ void app_main(void)
     heap_checkpoint("sd_mount");
     if (s_sd_ok) {
         config_read_file(&s_cfg);
+        loadouts_read_file();
         scan_payloads();
     }
     /* One line per boot, always. This is deliberately NOT the opt-in boot log:
@@ -1618,6 +1938,8 @@ void app_main(void)
      * exposed until a payload asks with ATTACKMODE STORAGE. */
     if (s_sd_ok) usb_msc_init(s_card, s_cfg.msc_partition);
     heap_checkpoint("usb_msc_init");
+    payload_crypt_init();
+    heap_checkpoint("payload_crypt_init");
     /* The payload text: PSRAM by preference, a small internal buffer only if
      * there is no PSRAM at all. Never a large static in internal DRAM. */
     s_payload_buf = heap_caps_malloc(PAYLOAD_MAX, MALLOC_CAP_SPIRAM);
@@ -1635,7 +1957,13 @@ void app_main(void)
     heap_checkpoint("load_selected");
 
     if (s_flash_mode) ESP_LOGW(TAG, "FLASH MODE (BOOT held) - USB-HID NOT started");
-    else              usb_hid_init(s_cfg.usb_vid, s_cfg.usb_pid, s_cfg.usb_mfr, s_cfg.usb_product);
+    else {
+        usb_hid_init(s_cfg.usb_vid, s_cfg.usb_pid, s_cfg.usb_mfr, s_cfg.usb_product);
+        /* The USB network gadget rides the same TinyUSB stack, so it is set up
+         * right after HID and only when HID started (never in flash mode). The
+         * interface then exists but stays DOWN until net_sync() arms it below. */
+        usb_net_init();
+    }
 
     /* Wireless console: WPA2 SoftAP + secure HTTP console.
      *
@@ -1664,6 +1992,11 @@ void app_main(void)
             }
         }
     }
+
+    /* If a saved config enabled the USB network gadget, arm it now (never in
+     * flash mode - net_sync() enforces that). Default is off, so this is a
+     * no-op unless the admin turned allow_net on. */
+    net_sync();
 
     ESP_LOGI(TAG, "Dolos up. mode=%s payloads=%d layout=%s speed=%s dry=%d pin=%s",
              s_flash_mode ? "FLASH" : "HID", s_npayloads, layout_name(s_cfg.layout),

@@ -5,7 +5,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O1 -g $(INC)
 DUCKY  := ../../components/ducky/src
 DSRC   := $(DUCKY)/dscript.c $(DUCKY)/ducky.c $(DUCKY)/hid_keymap.c $(DUCKY)/layout.c $(DUCKY)/unicode.c $(DUCKY)/lint.c
 BIN    := ./bin
-SUITES := test_sbuf test_dscript test_keymap test_ducky test_dui test_layout test_config test_auth test_unicode test_lint test_fuzz test_menu test_button
+SUITES := test_sbuf test_dscript test_keymap test_ducky test_dui test_layout test_config test_auth test_unicode test_lint test_inspect test_loadout test_mbr test_plfmt test_fuzz test_menu test_button
 
 .PHONY: all clean portability
 
@@ -23,9 +23,10 @@ all: portability $(SUITES:%=run-%)
 # -std=c11. Twice now one of these has compiled cleanly here and failed on the
 # Linux runner, so the portable sources are checked before anything is built.
 POSIX_ONLY := strncasecmp strcasecmp strnlen strdup strsep index rindex
-PORTABLE := $(DUCKY)/dscript.c $(DUCKY)/ducky.c $(DUCKY)/lint.c \
+PORTABLE := $(DUCKY)/dscript.c $(DUCKY)/ducky.c $(DUCKY)/lint.c $(DUCKY)/inspect.c \
             $(DUCKY)/hid_keymap.c $(DUCKY)/layout.c $(DUCKY)/unicode.c \
-            $(DUCKY)/dconfig.c $(DUCKY)/menu.c ../../components/dconsole/src/auth.c
+            $(DUCKY)/dconfig.c $(DUCKY)/loadout.c $(DUCKY)/menu.c $(DUCKY)/mbr.c $(DUCKY)/plfmt.c \
+            ../../components/dconsole/src/auth.c
 portability:
 	@bad=0; for f in $(PORTABLE); do \
 	  code=$$(sed -e 's://.*::' -e '/^[[:space:]]*\*/d' -e 's:/\*.*\*/::' $$f); \
@@ -49,6 +50,9 @@ $(BIN)/test_unicode: test_unicode.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
 $(BIN)/test_lint:    test_lint.c    $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
+# inspect.c pulls in the linter (in DSRC) and speed_key_delay_ms (dconfig.c).
+$(BIN)/test_inspect: test_inspect.c $(DUCKY)/inspect.c $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@
 $(BIN)/test_dscript: test_dscript.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
 # The fuzz suite is always built WITH sanitizers: a buffer overrun in a parser
@@ -58,7 +62,16 @@ $(BIN)/test_fuzz:    test_fuzz.c    $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $(SAN) $^ -o $@
 $(BIN)/test_config:  test_config.c  $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
+# loadout.c needs layout_from_name/os_from_name (in DSRC) + config_defaults (dconfig.c).
+$(BIN)/test_loadout: test_loadout.c $(DUCKY)/loadout.c $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@
 $(BIN)/test_menu:    test_menu.c    $(DUCKY)/menu.c $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@
+# mbr.c is pure (string.h only): the image-swap partition logic, no card needed.
+$(BIN)/test_mbr:     test_mbr.c     $(DUCKY)/mbr.c | $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@
+# plfmt.c is pure (string.h only): the encrypted-payload envelope parser.
+$(BIN)/test_plfmt:   test_plfmt.c   $(DUCKY)/plfmt.c | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
 $(BIN)/test_button:  test_button.c  ../../components/ui/src/button.c | $(BIN)
 	$(CC) $(CFLAGS) $(UIINC) $^ -o $@
@@ -75,9 +88,9 @@ clean:
 # --- UI suite + mockups ---
 UI := ../../components/ui/src
 UIINC := -I../../components/ui/include
-$(BIN)/test_dui: test_dui.c $(UI)/dui.c $(UI)/canvas.c $(UI)/font5x8.c $(UI)/font7x12.c $(UI)/qrcodegen.c $(DUCKY)/menu.c $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
+$(BIN)/test_dui: test_dui.c $(UI)/dui.c $(UI)/canvas.c $(UI)/font5x8.c $(UI)/font7x12.c $(UI)/qrcodegen.c $(DUCKY)/menu.c $(DUCKY)/dconfig.c $(DUCKY)/inspect.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $(UIINC) $^ -o $@
-$(BIN)/render_mockup: render_mockup.c $(UI)/dui.c $(UI)/canvas.c $(UI)/font5x8.c $(UI)/font7x12.c $(UI)/qrcodegen.c $(DUCKY)/menu.c $(DUCKY)/dconfig.c $(DSRC) | $(BIN)
+$(BIN)/render_mockup: render_mockup.c $(UI)/dui.c $(UI)/canvas.c $(UI)/font5x8.c $(UI)/font7x12.c $(UI)/qrcodegen.c $(DUCKY)/menu.c $(DUCKY)/dconfig.c $(DUCKY)/inspect.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $(UIINC) $^ -o $@
 .PHONY: ui mockups
 ui: run-test_dui

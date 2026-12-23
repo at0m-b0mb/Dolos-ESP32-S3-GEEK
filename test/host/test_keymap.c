@@ -48,4 +48,38 @@ TEST_MAIN_BEGIN
         CHECK(!hid_named_key("F00000000000000000025", &k), "leading zeros do not overflow either");
         CHECK(hid_named_key("F012", &k) && k == (HID_KEY_F1 + 11), "but F012 is still F12");
     }
+
+    SUITE("keymap: broad DuckyScript modifier aliases");
+    {
+        /* Left-hand extras */
+        CHECK(hid_modifier("SUPER", &m) && m == HID_MOD_LGUI, "SUPER = GUI (Linux)");
+        CHECK(hid_modifier("OPTION", &m) && m == HID_MOD_LALT, "OPTION = ALT (mac)");
+        /* Right-hand modifiers now exist as distinct bits */
+        CHECK(hid_modifier("RCTRL", &m) && m == HID_MOD_RCTRL, "RCTRL");
+        CHECK(hid_modifier("RCONTROL", &m) && m == HID_MOD_RCTRL, "RCONTROL alias");
+        CHECK(hid_modifier("RSHIFT", &m) && m == HID_MOD_RSHIFT, "RSHIFT");
+        CHECK(hid_modifier("RALT", &m) && m == HID_MOD_RALT, "RALT");
+        CHECK(hid_modifier("ALTGR", &m) && m == HID_MOD_RALT, "ALTGR = right Alt");
+        CHECK(hid_modifier("RGUI", &m) && m == HID_MOD_RGUI, "RGUI");
+        CHECK(hid_modifier("RWIN", &m) && m == HID_MOD_RGUI, "RWIN alias");
+        /* The left and right halves are genuinely different bits */
+        CHECK(HID_MOD_LCTRL != HID_MOD_RCTRL && HID_MOD_LGUI != HID_MOD_RGUI,
+              "left and right modifiers are distinct bits");
+    }
+
+    SUITE("keymap: broad DuckyScript named-key aliases");
+    {
+        /* Hak5's own key reference spells it SCROLLOCK (one L) */
+        CHECK(hid_named_key("SCROLLOCK", &k) && k == HID_KEY_SCROLLLOCK, "SCROLLOCK (Hak5 spelling)");
+        CHECK(hid_named_key("SCROLLLOCK", &k) && k == HID_KEY_SCROLLLOCK, "SCROLLLOCK still works");
+        CHECK(hid_named_key("SPACEBAR", &k) && k == HID_KEY_SPACE, "SPACEBAR = SPACE");
+        CHECK(hid_named_key("APPLICATION", &k) && k == HID_KEY_APPLICATION, "APPLICATION = MENU");
+        CHECK(hid_named_key("CONTEXT", &k) && k == HID_KEY_APPLICATION, "CONTEXT = MENU");
+        CHECK(hid_named_key("PRTSCN", &k) && k == HID_KEY_PRTSCR, "PRTSCN = PrintScreen");
+        CHECK(hid_named_key("SYSRQ", &k) && k == HID_KEY_PRTSCR, "SYSRQ = PrintScreen");
+        CHECK(hid_named_key("NUM_LOCK", &k) && k == HID_KEY_NUMLOCK, "NUM_LOCK alias");
+        /* and the originals are untouched */
+        CHECK(hid_named_key("SPACE", &k) && k == HID_KEY_SPACE, "SPACE unchanged");
+        CHECK(hid_named_key("MENU", &k) && k == HID_KEY_APPLICATION, "MENU unchanged");
+    }
 TEST_MAIN_END

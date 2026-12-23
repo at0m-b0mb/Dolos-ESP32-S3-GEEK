@@ -52,6 +52,25 @@ bool usb_msc_exposed(void);
 int      usb_msc_partition(void);
 uint32_t usb_msc_size_mb(void);
 
+/* --- image swap: choose which partition the host is shown ---------------
+ *
+ * A card formatted with several data partitions holds several prepared disk
+ * images; the operator can swap which one the host sees without reflashing.
+ * The swap is refused while the window is exposed - the backing must never
+ * change under a mounted host - so the caller takes it back first. */
+
+/* Point the window at partition `part` (1-based). Returns false and changes
+ * nothing if it is exposed, or `part` is not a usable partition. */
+bool usb_msc_select(int part);
+
+/* Cycle to the next usable partition. Returns the new 1-based partition, or 0
+ * if it is exposed or there is nothing else to switch to. */
+int  usb_msc_next(void);
+
+/* How many usable (shareable) partitions the card offers. 0 or 1 means there
+ * is nothing to swap between. */
+int  usb_msc_image_count(void);
+
 /* Has the host written to the window since it was exposed? Worth showing: it
  * is the difference between "a drive was offered" and "something was put on
  * it", which is exactly what an engagement log wants to record. */

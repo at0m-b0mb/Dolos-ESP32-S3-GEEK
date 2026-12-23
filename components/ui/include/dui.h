@@ -11,6 +11,7 @@
 #include "canvas.h"
 #include "menu.h"   /* settings model drawn by the menu screen */
 #include "qrcodegen.h"
+#include "inspect.h"  /* payload_summary_t for the pre-arm briefing */
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,7 @@ typedef enum {
     DUI_MENU,       /* settings menu: tap=next, hold=change       */
     DUI_INFO,       /* console join screen: QR + big credentials  */
     DUI_DONE,       /* payload sent                               */
+    DUI_INSPECT,    /* pre-arm briefing: what this payload will do */
 } dui_mode_t;
 
 typedef struct {
@@ -56,7 +58,10 @@ typedef struct {
     int      menu_sel;         /* highlighted settings row (DUI_MENU)     */
     const dolos_config_t *cfg; /* live settings, shown in the menu        */
     bool     degraded;         /* a previous boot crashed                  */
-    bool     console_up;       /* HTTP console actually running            */
+    bool     console_up;       /* console actually running                 */
+    bool     console_secure;   /* console is HTTPS (show https:// join URL) */
+    bool     net_active;       /* USB network gadget armed -> prominent banner */
+    const char *net_ip;        /* gateway address the host is handed (NULL = hide) */
     bool     safe_boot;        /* last boot crashed: optional subsystems off */
     ui_lock_t ui_lock;         /* how much of the UI the button may reach */
     bool     run_failed;       /* the last run typed nothing               */
@@ -64,6 +69,7 @@ typedef struct {
     int      lint_problems;    /* >0 = payload has errors, arming blocked */
     int      lint_line;        /* line number of the first problem        */
     const char *lint_msg;      /* short description of it                 */
+    const payload_summary_t *summary; /* the pre-arm briefing (DUI_INSPECT); may be NULL */
     uint16_t anim;
 } dui_state_t;
 

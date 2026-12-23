@@ -26,6 +26,7 @@ static uint16_t mode_color(dui_mode_t m)
         case DUI_ARMED:     return DU_ARMED;
         case DUI_COUNTDOWN: return DU_FIRE;
         case DUI_RUNNING:   return DU_FIRE;
+        case DUI_INSPECT:   return DU_ARMED;
         case DUI_MENU:
         case DUI_INFO:      return DU_DONE;
         default:            return DU_DONE;
@@ -41,6 +42,7 @@ static const char *mode_word(dui_mode_t m)
         case DUI_RUNNING:   return "RUNNING";
         case DUI_MENU:      return "SETTINGS";
         case DUI_INFO:      return "CONSOLE";
+        case DUI_INSPECT:   return "INSPECT";
         default:            return "SENT";
     }
 }
@@ -81,7 +83,7 @@ static void draw_header(canvas_t *cv, const dui_state_t *st)
     uint16_t uc = st->usb_mounted ? DU_SAFE : DU_DIM;
     cv_fill_circle(cv, W - cv_text_width(u, 1) - 9, 7, 3, uc);
     cv_text(cv, W - cv_text_width(u, 1) - 3, 4, u, uc, -1, 1);
-    cv_hline(cv, 0, 15, W, st->remote_fire_enabled ? DU_FIRE : DU_ACCENT);
+    cv_hline(cv, 0, 15, W, (st->net_active || st->remote_fire_enabled) ? DU_FIRE : DU_ACCENT);
 }
 
 /* persistent, non-covert banner whenever the admin has enabled remote fire */
@@ -89,6 +91,21 @@ static void draw_rf_banner(canvas_t *cv)
 {
     cv_fill_rect(cv, 0, H - 25, W, 11, DU_FIRE);
     cv_text_center(cv, W / 2, H - 24, "REMOTE FIRE ARMED", DU_BG, -1, 1);
+}
+
+/* The USB network gadget is the most consequential capability on the device, so
+ * while it is armed it owns the banner outright - it must never be a quiet
+ * state. The host address it is serving rides along when there is room. */
+static void draw_net_banner(canvas_t *cv, const dui_state_t *st)
+{
+    cv_fill_rect(cv, 0, H - 25, W, 11, DU_FIRE);
+    if (st->net_ip) {
+        char nb[40];
+        snprintf(nb, sizeof(nb), "USB NET ACTIVE  %s", st->net_ip);
+        cv_text_center(cv, W / 2, H - 24, nb, DU_BG, -1, 1);
+    } else {
+        cv_text_center(cv, W / 2, H - 24, "USB NETWORK ACTIVE", DU_BG, -1, 1);
+    }
 }
 
 static void draw_footer(canvas_t *cv, const dui_state_t *st)
@@ -338,7 +355,82 @@ static void draw_info(canvas_t *cv, const dui_state_t *st)
      * whatever room is left rather than a reserved row. */
     /* The address is in the QR and on the console itself, so it only appears
      * when the credentials have left room for it. */
-    if (y + 8 < H - 13) cv_text(cv, tx, H - 21, "http://192.168.4.1", DU_DIM, -1, 1);
+    if (y + 8 < H - 13)
+        cv_text(cv, tx, H - 21,
+                st->console_secure ? "https://192.168.4.1" : "http://192.168.4.1",
+                DU_DIM, -1, 1);
+}
+
+/* Flags that genuinely change the host (destroy/elevate/hide/exfiltrate) are
+ * drawn in the fire colour; the rest (downloads, shells, persistence, storage)
+ * in amber. Nothing is red to alarm - red is "read this one first". */
+static uint16_t flag_color(uint8_t k)
+{
+    switch (k) {
+        case FLAG_DESTRUCTIVE: case FLAG_PRIVESC:
+        case FLAG_ENCODED:     case FLAG_EXFIL:   return DU_FIRE;
+        default:                                  return DU_ARMED;
+    }
+}
+
+static void fmt_runtime(char *buf, size_t cap, uint32_t ms)
+{
+    if (ms < 1000)        snprintf(buf, cap, "~%ums", (unsigned)ms);
+    else if (ms < 60000)  snprintf(buf, cap, "~%u.%us", (unsigned)(ms / 1000), (unsigned)((ms % 1000) / 100));
+    else { unsigned s = ms / 1000; snprintf(buf, cap, "~%um%02us", s / 60, s % 60); }
+}
+
+/* The pre-arm briefing (DUI_INSPECT): what the selected payload will do to the
+ * host, BEFORE the operator commits to arming it. The header word INSPECT is
+ * drawn by the common path; this fills the body. */
+static void draw_inspect(canvas_t *cv, const dui_state_t *st)
+{
+    const payload_summary_t *s = st->summary;
+    const char *title = (s && s->has_meta && s->title[0]) ? s->title
+                      : (st->payload_name ? st->payload_name : "payload");
+    draw_fit_scale1(cv, 6, 36, title, DU_INK, W - 12);
+
+    if (!s) {
+        cv_text_center(cv, W / 2, 70, "NO SUMMARY AVAILABLE", DU_DIM, -1, 1);
+        cv_text_center(cv, W / 2, H - 23, "HOLD = ARM    TAP = BACK", DU_DIM, -1, 1);
+        return;
+    }
+
+    /* keystrokes + estimated runtime; a trailing '+' means it is a lower bound */
+    char rt[24], stat[64];
+    fmt_runtime(rt, sizeof(rt), s->est_runtime_ms);
+    snprintf(stat, sizeof(stat), "%ld keys  %s%s", s->keystrokes, rt,
+             s->unresolved_lines ? "+" : "");
+    cv_text(cv, 6, 48, stat, DU_SAFE, -1, 1);
+
+    /* storage/exfil markers, right-aligned on the stat row */
+    int sx = W - 6;
+    if (s->uses_exfil)   { sx -= cv_text_width("EXFIL", 1);   cv_text(cv, sx, 48, "EXFIL", DU_FIRE, -1, 1); sx -= 8; }
+    if (s->uses_storage) { sx -= cv_text_width("STORAGE", 1); cv_text(cv, sx, 48, "STORAGE", DU_ARMED, -1, 1); }
+
+    /* up to three flags, then the rest as a count, then the honest lower-bound
+     * note - all flowing down a running cursor so nothing overlaps, and all kept
+     * above the action hint at the bottom. */
+    const int hint_y = H - 23;
+    int y = 60, shown = 0;
+    for (int i = 0; i < s->nflags && shown < 3; i++, shown++) {
+        char fl[72];
+        snprintf(fl, sizeof(fl), "L%d %s %s", s->flag[i].line,
+                 danger_kind_name((danger_kind_t)s->flag[i].kind), s->flag[i].label);
+        draw_fit_scale1(cv, 6, y, fl, flag_color(s->flag[i].kind), W - 12);
+        y += 9;
+    }
+    if (s->nflags == 0) { cv_text(cv, 6, y, "No flagged actions", DU_SAFE, -1, 1); y += 9; }
+    else if (s->nflags > shown) {
+        char more[32]; snprintf(more, sizeof(more), "+%d more flagged", s->nflags - shown);
+        cv_text(cv, 6, y, more, DU_DIM, -1, 1); y += 9;
+    }
+    if (s->unresolved_lines > 0 && y + 8 <= hint_y) {
+        char lb[64];
+        snprintf(lb, sizeof(lb), "lower bound: %d line(s) unresolved", s->unresolved_lines);
+        draw_fit_scale1(cv, 6, y, lb, DU_DIM, W - 12);
+    }
+    cv_text_center(cv, W / 2, hint_y, "HOLD = ARM    TAP = BACK", DU_DIM, -1, 1);
 }
 
 void dui_render(canvas_t *cv, const dui_state_t *st)
@@ -460,10 +552,15 @@ void dui_render(canvas_t *cv, const dui_state_t *st)
             big_center(cv, W / 2, 54, st->dry_run ? "DRY-RUN COMPLETE" : "PAYLOAD SENT", DU_INK, 1);
             big_center(cv, W / 2, 76, "TAP TO RETURN TO SAFE", DU_DIM, 1);
             break;
+        case DUI_INSPECT:
+            draw_inspect(cv, st);
+            break;
     }
     /* Handing the card to another machine is not a silent act. It gets the
      * same standing banner as remote fire, for the same reason. */
-    if (st->storage_shared) {
+    if (st->net_active) {
+        draw_net_banner(cv, st);
+    } else if (st->storage_shared) {
         cv_fill_rect(cv, 0, H - 25, W, 11, DU_ARMED);
         char sb[40];
         snprintf(sb, sizeof(sb), "STORAGE SHARED - PART %d", st->storage_part);

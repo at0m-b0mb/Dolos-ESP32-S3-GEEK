@@ -8,6 +8,9 @@
 #include "esp_timer.h"
 #include "tinyusb.h"
 #include "class/hid/hid_device.h"
+#if CFG_TUD_NCM
+#include "class/net/net_device.h"   /* TUD_CDC_NCM_DESCRIPTOR, CFG_TUD_NET_MTU */
+#endif
 
 static const char *TAG = "usb_hid";
 static volatile uint8_t s_leds = 0; /* host LED state: exfil return channel */
@@ -30,11 +33,38 @@ static const uint8_t s_hid_report[] = {
 /* HID uses the IN-and-OUT descriptor: it is seven bytes longer because of the
  * second endpoint, and the config total length must say so or the host reads a
  * truncated configuration. */
-#define DOLOS_CFG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + TUD_MSC_DESC_LEN)
-#define ITF_NUM_HID  0
-#define ITF_NUM_MSC  1
+/* P1 USB network gadget: a third class, CDC-NCM, is added to the composite when
+ * CFG_TUD_NCM is built in. NCM is bound driver-free by Windows 10+, macOS and
+ * Linux, so it is the broadest-compatible choice (RNDIS is gone from current
+ * Windows; ECM never worked there). Like MSC the interface is ALWAYS present in
+ * the descriptor - interfaces cannot appear after enumeration - but it does
+ * nothing until the operator arms it: no IP, no DHCP, no route, so the host sees
+ * an Ethernet adapter that never comes up. usb_net.c brings the link up only on
+ * an explicit, on-screen, audit-logged arm, and never in flash mode.
+ *
+ * Endpoint map (must not collide): HID 0x01/0x81, MSC 0x02/0x82,
+ * NCM notify-IN 0x83, NCM data-OUT 0x04 / data-IN 0x84.  4 IN + 3 OUT, within
+ * the ESP32-S3 OTG budget.
+ *
+ * The MAC string index is NOT free: tinyusb_net_init() injects the device MAC
+ * string at tusb_get_mac_string_id(), which for this HID+MSC+NCM build evaluates
+ * to 6 inside esp_tinyusb. So index 6 is reserved for the (injected) MAC and the
+ * NCM descriptor below references 6 for it; index 7 is the interface name. */
+#if CFG_TUD_NCM
+#  define DOLOS_NET_DESC_LEN  TUD_CDC_NCM_DESC_LEN
+#  define DOLOS_ITF_COUNT     4
+#else
+#  define DOLOS_NET_DESC_LEN  0
+#  define DOLOS_ITF_COUNT     2
+#endif
+#define DOLOS_CFG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_INOUT_DESC_LEN + TUD_MSC_DESC_LEN + DOLOS_NET_DESC_LEN)
+#define ITF_NUM_HID       0
+#define ITF_NUM_MSC       1
+#define ITF_NUM_NET       2   /* NCM control; NCM data takes interface 3 */
+#define STRID_NET_MAC     6   /* == tusb_get_mac_string_id() for this build  */
+#define STRID_NET_NAME    7
 static const uint8_t s_config[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 2, 0, DOLOS_CFG_TOTAL_LEN,
+    TUD_CONFIG_DESCRIPTOR(1, DOLOS_ITF_COUNT, 0, DOLOS_CFG_TOTAL_LEN,
                           TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     /* An interrupt OUT endpoint, so the host can actually SEND us the lock-key
      * LED state.
@@ -52,6 +82,11 @@ static const uint8_t s_config[] = {
                              0x01, 0x81, 16, 1),
     /* string index 5, OUT 0x02 / IN 0x82, 64-byte packets */
     TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, 5, 0x02, 0x82, 64),
+#if CFG_TUD_NCM
+    /* NCM: itf, name-str, mac-str, notify-IN+size, data-OUT, data-IN, data-size, MTU */
+    TUD_CDC_NCM_DESCRIPTOR(ITF_NUM_NET, STRID_NET_NAME, STRID_NET_MAC,
+                           0x83, 64, 0x04, 0x84, 64, CFG_TUD_NET_MTU),
+#endif
 };
 
 /* String + device descriptors are filled from config so the USB identity can be
@@ -59,8 +94,19 @@ static const uint8_t s_config[] = {
  * "Dolos". */
 static char s_mfr[24]  = "Dolos";
 static char s_prod[32] = "Dolos HID Keyboard";
+/* Index 6 is a placeholder: tinyusb_net_init() overwrites it with the real MAC
+ * string during net bring-up (see usb_hid.c descriptor comment). Index 7 names
+ * the NCM interface. The table holds 8 entries only when NCM is built in -
+ * USB_STRING_DESCRIPTOR_ARRAY_SIZE is 8, which indices 0..7 exactly fill. */
+#if CFG_TUD_NCM
+static const char *s_strdesc[8] = { (const char[]){0x09, 0x04}, s_mfr, s_prod, "000001",
+                                   "Dolos HID", "Dolos Storage", "020000000000", "Dolos Net" };
+#define DOLOS_STR_COUNT 8
+#else
 static const char *s_strdesc[6] = { (const char[]){0x09, 0x04}, s_mfr, s_prod, "000001",
                                    "Dolos HID", "Dolos Storage" };
+#define DOLOS_STR_COUNT 6
+#endif
 
 static tusb_desc_device_t s_dev = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
@@ -184,13 +230,23 @@ void usb_hid_init(uint16_t vid, uint16_t pid, const char *mfr, const char *produ
 {
     if (vid) s_dev.idVendor = vid;
     if (pid) s_dev.idProduct = pid;
+#if CFG_TUD_NCM
+    /* With an NCM interface the config carries an Interface Association
+     * Descriptor. Declaring the device as the USB-IF "Miscellaneous / common
+     * class / IAD" triple is what tells Windows to read the IAD and group the
+     * two NCM interfaces; without it some hosts mis-bind the pair. HID and MSC
+     * keep their own per-interface class codes underneath. */
+    s_dev.bDeviceClass    = TUSB_CLASS_MISC;
+    s_dev.bDeviceSubClass = MISC_SUBCLASS_COMMON;
+    s_dev.bDeviceProtocol = MISC_PROTOCOL_IAD;
+#endif
     if (mfr && *mfr)     { strncpy(s_mfr, mfr, sizeof(s_mfr) - 1); s_mfr[sizeof(s_mfr)-1] = 0; }
     if (product && *product) { strncpy(s_prod, product, sizeof(s_prod) - 1); s_prod[sizeof(s_prod)-1] = 0; }
 
     const tinyusb_config_t cfg = {
         .device_descriptor = &s_dev,
         .string_descriptor = s_strdesc,
-        .string_descriptor_count = 6,
+        .string_descriptor_count = DOLOS_STR_COUNT,
         .external_phy = false,
         .configuration_descriptor = s_config,
     };

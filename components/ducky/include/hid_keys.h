@@ -5,12 +5,17 @@
 #ifndef DOLOS_HID_KEYS_H
 #define DOLOS_HID_KEYS_H
 
-/* Modifier byte (report byte 0) */
+/* Modifier byte (report byte 0). Left and right halves are distinct HID bits;
+ * most payloads use the left ones, but DuckyScript dialects name the right-hand
+ * modifiers too (RCTRL/RSHIFT/RALT/RGUI), so all eight are defined. */
 #define HID_MOD_LCTRL   0x01
 #define HID_MOD_LSHIFT  0x02
 #define HID_MOD_LALT    0x04
 #define HID_MOD_LGUI    0x08
+#define HID_MOD_RCTRL   0x10
+#define HID_MOD_RSHIFT  0x20
 #define HID_MOD_RALT    0x40   /* AltGr - international symbols */
+#define HID_MOD_RGUI    0x80
 
 /* Letters/numbers */
 #define HID_KEY_NONE    0x00

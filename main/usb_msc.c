@@ -1,4 +1,5 @@
 #include "usb_msc.h"
+#include "mbr.h"
 #include <string.h>
 #include "esp_log.h"
 #include "tusb.h"
@@ -11,8 +12,20 @@ static uint32_t s_lba_count;      /* its length, in sectors                  */
 static int      s_part;           /* which partition (1-based), 0 = none     */
 static bool     s_exposed;        /* is the host allowed at it right now?    */
 static bool     s_written;        /* has the host actually written anything? */
+static mbr_part_t s_parts[MBR_PARTS];  /* the whole table, for image swapping */
+static uint64_t   s_cap;               /* card capacity in sectors            */
 
 #define SECTOR_SZ 512
+
+/* Point the window at a usable partition (0-based). Returns true on success. */
+static bool window_to(int idx0)
+{
+    if (!mbr_part_usable(s_parts, idx0, s_cap)) return false;
+    s_part = idx0 + 1;
+    s_lba_start = s_parts[idx0].start;
+    s_lba_count = s_parts[idx0].count;
+    return true;
+}
 
 bool usb_msc_available(void) { return s_card != NULL && s_lba_count > 0; }
 bool usb_msc_exposed(void)   { return s_exposed; }
@@ -26,48 +39,73 @@ uint32_t usb_msc_size_mb(void)
 bool usb_msc_init(sdmmc_card_t *card, int want)
 {
     s_card = card; s_part = 0; s_lba_start = s_lba_count = 0;
+    memset(s_parts, 0, sizeof(s_parts));
     if (!card) return false;
-    if (want < 1 || want > 4) want = 2;
+    s_cap = card->csd.capacity;
+    if (want < 1 || want > MBR_PARTS) want = 2;
 
-    /* Read the MBR. The partition table is four 16-byte entries at offset
-     * 0x1BE; bytes 8..11 of each are the first LBA and 12..15 the sector
-     * count, both little-endian. */
     static uint8_t mbr[SECTOR_SZ];
     if (sdmmc_read_sectors(card, mbr, 0, 1) != ESP_OK) {
         ESP_LOGW(TAG, "could not read the partition table");
         return false;
     }
-    if (mbr[510] != 0x55 || mbr[511] != 0xAA) {
+    if (!mbr_parse(mbr, s_parts)) {
         ESP_LOGW(TAG, "card has no partition table - it is one big volume, "
-                      "so there is no second partition to share");
+                      "so there is no partition to share");
         return false;
     }
 
-    const uint8_t *e = &mbr[0x1BE + (want - 1) * 16];
-    uint8_t type = e[4];
-    uint32_t start = (uint32_t)e[8] | ((uint32_t)e[9] << 8) |
-                     ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
-    uint32_t count = (uint32_t)e[12] | ((uint32_t)e[13] << 8) |
-                     ((uint32_t)e[14] << 16) | ((uint32_t)e[15] << 24);
-
-    if (type == 0 || count == 0) {
-        ESP_LOGW(TAG, "partition %d is empty - format the card with a second "
-                      "partition to use ATTACKMODE STORAGE", want);
-        return false;
+    /* Prefer the partition the operator asked for; fall back to the first
+     * usable one so a mis-set default still gives a share when the card has an
+     * image elsewhere. */
+    int idx0 = want - 1;
+    if (!window_to(idx0)) {
+        int first = mbr_next_usable(s_parts, s_cap, -1);
+        if (first < 0) {
+            ESP_LOGW(TAG, "no usable data partition - format the card with one "
+                          "to use ATTACKMODE STORAGE");
+            return false;
+        }
+        if (idx0 >= 0 && idx0 < MBR_PARTS && s_parts[idx0].count)
+            ESP_LOGW(TAG, "partition %d runs past the card end - using partition %d instead",
+                     want, first + 1);
+        window_to(first);
     }
-    /* Refuse a window that runs past the end of the card. A partition table can
-     * be wrong, and clamping silently would let the host address sectors that
-     * are not there. */
-    if ((uint64_t)start + count > card->csd.capacity) {
-        ESP_LOGE(TAG, "partition %d claims sectors past the end of the card - refusing", want);
-        return false;
-    }
-
-    s_part = want; s_lba_start = start; s_lba_count = count;
-    ESP_LOGI(TAG, "partition %d available to share: %lu MB (LBA %lu..%lu), type 0x%02X",
-             want, (unsigned long)usb_msc_size_mb(), (unsigned long)start,
-             (unsigned long)(start + count - 1), type);
+    ESP_LOGI(TAG, "image: partition %d, %lu MB (LBA %lu..%lu); %d image(s) on card",
+             s_part, (unsigned long)usb_msc_size_mb(), (unsigned long)s_lba_start,
+             (unsigned long)(s_lba_start + s_lba_count - 1), usb_msc_image_count());
     return true;
+}
+
+int usb_msc_image_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < MBR_PARTS; i++)
+        if (mbr_part_usable(s_parts, i, s_cap)) n++;
+    return n;
+}
+
+bool usb_msc_select(int part)
+{
+    if (s_exposed) return false;                 /* never swap under the host */
+    if (part < 1 || part > MBR_PARTS) return false;
+    if (part == s_part) return true;             /* already there */
+    if (!window_to(part - 1)) return false;
+    ESP_LOGW(TAG, "image swapped to partition %d (%lu MB)",
+             s_part, (unsigned long)usb_msc_size_mb());
+    return true;
+}
+
+int usb_msc_next(void)
+{
+    if (s_exposed) return 0;                      /* can't swap while mounted */
+    int cur0 = s_part - 1;
+    int nxt = mbr_next_usable(s_parts, s_cap, cur0);
+    if (nxt < 0 || nxt == cur0) return 0;         /* nothing else to show */
+    window_to(nxt);
+    ESP_LOGW(TAG, "image swapped to partition %d (%lu MB)",
+             s_part, (unsigned long)usb_msc_size_mb());
+    return s_part;
 }
 
 bool usb_msc_expose(bool on)

@@ -84,8 +84,8 @@ CTRL ALT DELETE           REM  fold multiple modifiers
 REPEAT 3                  REM  repeat the previous command 3 more times
 ```
 
-**Modifiers:** `CTRL`/`CONTROL`, `ALT`, `SHIFT`, `GUI`/`WINDOWS`/`COMMAND`.
-**Named keys:** `ENTER` `ESC` `TAB` `SPACE` `BACKSPACE` `DELETE` `INSERT` `HOME` `END` `PAGEUP` `PAGEDOWN` `UP` `DOWN` `LEFT` `RIGHT` `CAPSLOCK` `MENU` `PRINTSCREEN` `F1`–`F12`.
+**Modifiers:** `CTRL`/`CONTROL`, `ALT`/`OPTION`, `SHIFT`, `GUI`/`WINDOWS`/`COMMAND`/`SUPER`, and the right-hand `RCTRL` `RSHIFT` `RALT`/`ALTGR` `RGUI`.
+**Named keys:** `ENTER` `ESC` `TAB` `SPACE` `BACKSPACE` `DELETE` `INSERT` `HOME` `END` `PAGEUP` `PAGEDOWN` `UP` `DOWN` `LEFT` `RIGHT` `CAPSLOCK` `NUMLOCK` `SCROLLOCK` `MENU`/`APP` `PRINTSCREEN` `PAUSE`/`BREAK` `F1`–`F24`, plus the numeric keypad (`KPAD_*`/`NUMPAD_*`). Common alternate spellings are accepted.
 
 **Mouse + media:** `MOUSEMOVE x y` · `MOUSECLICK L|R|M` · `MOUSEWHEEL n` · `MEDIA PLAY|NEXT|PREV|MUTE|VOLUP|VOLDOWN`.
 

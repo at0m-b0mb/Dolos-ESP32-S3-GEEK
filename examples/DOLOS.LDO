@@ -1,0 +1,46 @@
+# DOLOS.LDO - named "mission" loadouts. Drop this in the root of the microSD
+# card next to DOLOS.CFG. Entirely optional: with no file, the LOADOUT menu item
+# simply shows "-". Authorized security testing only.
+#
+# Each [Name] below is one loadout. Holding BOOT on the LOADOUT menu item cycles
+# through them and applies the one shown; its settings merge over DOLOS.CFG and,
+# if it names a payload present on the card, that payload is selected too.
+#
+# A loadout only ever changes WHAT is typed and HOW FAST - never the device's
+# posture. Wi-Fi/console, USB identity, mass storage and the UI lock are
+# deliberately NOT loadout settings: switching mission can't silently open the
+# console or change how the device enumerates. Set those once in DOLOS.CFG.
+#
+# Keys (all optional; omit one to leave that setting as DOLOS.CFG has it):
+#   layout   us uk de fr es it pt se ch latam
+#   os       windows | linux | mac | auto
+#   speed    fast | balanced | reliable
+#   delay    ms between commands unless the payload overrides (0..60000)
+#   pin      tap-dialed arm code, digits 1-9 (empty clears it)
+#   payload  a .TXT filename on the card to select with this loadout
+#
+# Up to 8 loadouts are read; names may be up to 23 characters.
+
+[Win Recon US]
+layout  = us
+os      = windows
+speed   = balanced
+payload = KEYTEST.TXT
+
+[Mac Intl Careful]
+layout  = us
+os      = mac
+speed   = reliable
+delay   = 60
+payload = T8_INTL.TXT
+
+[Linux Fast]
+os      = linux
+speed   = fast
+payload = T5_SYSTEM.TXT
+
+[Locked Demo]
+os      = windows
+speed   = balanced
+pin     = 231
+payload = SELFTEST.TXT

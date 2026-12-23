@@ -59,7 +59,20 @@ bool hid_modifier(const char *tok, uint8_t *modbit)
     else if (ieq(tok, "ALT") || ieq(tok, "OPTION"))              m = HID_MOD_LALT;
     else if (ieq(tok, "GUI") || ieq(tok, "WINDOWS") ||
              ieq(tok, "WIN")  || ieq(tok, "COMMAND") ||
-             ieq(tok, "CMD")  || ieq(tok, "META"))               m = HID_MOD_LGUI;
+             ieq(tok, "CMD")  || ieq(tok, "META") ||
+             ieq(tok, "SUPER"))                                  m = HID_MOD_LGUI;
+    /* Right-hand modifiers. Named by several DuckyScript dialects and by
+     * payloads that need the right key specifically (some games, and shortcuts
+     * that distinguish the two). ALTGR is the right Alt by another name. */
+    else if (ieq(tok, "RCTRL") || ieq(tok, "RCONTROL") ||
+             ieq(tok, "RIGHTCTRL") || ieq(tok, "RIGHT_CTRL"))    m = HID_MOD_RCTRL;
+    else if (ieq(tok, "RSHIFT") || ieq(tok, "RIGHTSHIFT") ||
+             ieq(tok, "RIGHT_SHIFT"))                            m = HID_MOD_RSHIFT;
+    else if (ieq(tok, "RALT") || ieq(tok, "RIGHTALT") ||
+             ieq(tok, "RIGHT_ALT") || ieq(tok, "ALTGR") ||
+             ieq(tok, "ALT_GR"))                                 m = HID_MOD_RALT;
+    else if (ieq(tok, "RGUI") || ieq(tok, "RWIN") ||
+             ieq(tok, "RIGHTGUI") || ieq(tok, "RIGHT_GUI"))      m = HID_MOD_RGUI;
     else return false;
     if (modbit) *modbit = m;
     return true;
@@ -71,7 +84,7 @@ bool hid_named_key(const char *tok, uint8_t *key)
     if      (ieq(tok, "ENTER") || ieq(tok, "RETURN")) k = HID_KEY_ENTER;
     else if (ieq(tok, "ESC") || ieq(tok, "ESCAPE"))   k = HID_KEY_ESC;
     else if (ieq(tok, "TAB"))                         k = HID_KEY_TAB;
-    else if (ieq(tok, "SPACE"))                       k = HID_KEY_SPACE;
+    else if (ieq(tok, "SPACE") || ieq(tok, "SPACEBAR")) k = HID_KEY_SPACE;
     else if (ieq(tok, "BACKSPACE") || ieq(tok, "BKSP")) k = HID_KEY_BSPACE;
     else if (ieq(tok, "DELETE") || ieq(tok, "DEL"))   k = HID_KEY_DELETE;
     else if (ieq(tok, "INSERT"))                      k = HID_KEY_INSERT;
@@ -83,7 +96,7 @@ bool hid_named_key(const char *tok, uint8_t *key)
     else if (ieq(tok, "DOWN") || ieq(tok, "DOWNARROW") || ieq(tok, "DOWN_ARROW")) k = HID_KEY_DOWN;
     else if (ieq(tok, "LEFT") || ieq(tok, "LEFTARROW") || ieq(tok, "LEFT_ARROW")) k = HID_KEY_LEFT;
     else if (ieq(tok, "RIGHT") || ieq(tok, "RIGHTARROW") || ieq(tok, "RIGHT_ARROW")) k = HID_KEY_RIGHT;
-    else if (ieq(tok, "CAPSLOCK") || ieq(tok, "CAPS")) k = HID_KEY_CAPS;
+    else if (ieq(tok, "CAPSLOCK") || ieq(tok, "CAPS") || ieq(tok, "CAPS_LOCK")) k = HID_KEY_CAPS;
     /* Keypad. ALT-code payloads spell characters as ALT + digits on the
      * KEYPAD specifically - the number row does not produce the same result,
      * so these cannot be aliases for the top-row digits. */
@@ -103,11 +116,16 @@ bool hid_named_key(const char *tok, uint8_t *key)
     else if (ieq(tok, "KPAD_STAR") || ieq(tok, "KPAD_ASTERISK")) k = 0x55;
     else if (ieq(tok, "KPAD_SLASH")) k = 0x54;
     else if (ieq(tok, "KPAD_DOT") || ieq(tok, "KPAD_PERIOD")) k = 0x63;
-    else if (ieq(tok, "NUMLOCK"))                     k = HID_KEY_NUMLOCK;
-    else if (ieq(tok, "SCROLLLOCK") || ieq(tok, "SCROLL")) k = HID_KEY_SCROLLLOCK;
+    else if (ieq(tok, "NUMLOCK") || ieq(tok, "NUM_LOCK")) k = HID_KEY_NUMLOCK;
+    /* SCROLLOCK (one L) is how the Hak5 DuckyScript key reference itself spells
+     * it, so payloads copied from the docs use that; accept both spellings. */
+    else if (ieq(tok, "SCROLLLOCK") || ieq(tok, "SCROLLOCK") ||
+             ieq(tok, "SCROLL_LOCK") || ieq(tok, "SCROLL")) k = HID_KEY_SCROLLLOCK;
     else if (ieq(tok, "PAUSE") || ieq(tok, "BREAK"))  k = HID_KEY_PAUSE;
-    else if (ieq(tok, "MENU") || ieq(tok, "APP"))     k = HID_KEY_APPLICATION;
-    else if (ieq(tok, "PRINTSCREEN") || ieq(tok, "PRTSCR")) k = HID_KEY_PRTSCR;
+    else if (ieq(tok, "MENU") || ieq(tok, "APP") ||
+             ieq(tok, "APPLICATION") || ieq(tok, "CONTEXT")) k = HID_KEY_APPLICATION;
+    else if (ieq(tok, "PRINTSCREEN") || ieq(tok, "PRTSCR") ||
+             ieq(tok, "PRTSCN") || ieq(tok, "SYSRQ")) k = HID_KEY_PRTSCR;
     else if ((tok[0] == 'F' || tok[0] == 'f') && tok[1]) {
         /* Stop accumulating well before int can overflow.
          *
