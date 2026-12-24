@@ -280,8 +280,8 @@ int ducky_parse_line(ducky_state_t *st, const char *line,
          * there is no activity to wait for. Accepted so the surrounding payload
          * still runs, rather than failing on a line about a drive we do not
          * pretend to have. */
-        else if (kw(cmd, "WAIT_FOR_STORAGE_ACTIVITY") ||
-                 kw(cmd, "WAIT_FOR_STORAGE_INACTIVITY")) sp = DSP_NOP;
+        else if (kw(cmd, "WAIT_FOR_STORAGE_ACTIVITY"))    sp = DSP_WAIT_STORAGE_ACT;
+        else if (kw(cmd, "WAIT_FOR_STORAGE_INACTIVITY")) sp = DSP_WAIT_STORAGE_INACT;
         if (sp != DSP_NONE) {
             out[0].kind = DUCKY_SPECIAL; out[0].special = sp;
             out[0].key = 0; out[0].mods = 0; out[0].text[0] = 0;
@@ -289,16 +289,60 @@ int ducky_parse_line(ducky_state_t *st, const char *line,
         }
     }
     if (kw(cmd, "ATTACKMODE")) {
-        /* HID is what this device is. STORAGE would need a mass-storage
-         * interface it does not have, and silently continuing would leave a
-         * payload waiting for a drive that never appears - so it is refused. */
-        out[0].kind = DUCKY_SPECIAL; out[0].key = 0; out[0].mods = 0;
-        copy_bounded(out[0].text, sizeof(out[0].text), rest);
-        if (kw(rest, "OFF"))                       out[0].special = DSP_ATTACKMODE_OFF;
-        else if (strstr(rest, "STORAGE") || strstr(rest, "storage"))
-            out[0].special = DSP_ATTACKMODE_STORAGE;
-        else                                       out[0].special = DSP_ATTACKMODE_HID;
-        return 1;
+        int n = 0;
+        if (kw(rest, "OFF")) {
+            out[0].kind = DUCKY_SPECIAL; out[0].special = DSP_ATTACKMODE_OFF;
+            out[0].key = 0; out[0].mods = 0; out[0].text[0] = 0;
+            return 1;
+        }
+        bool has_storage = false, has_net = false, has_hid = false;
+        int part = -1;
+        const char *p = rest;
+        while (*p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (!*p) break;
+            char tok[16]; size_t tl = 0;
+            while (*p && *p != ' ' && *p != '\t' && tl < sizeof(tok) - 1)
+                tok[tl++] = *p++;
+            tok[tl] = 0;
+            if (kw(tok, "STORAGE") || kw(tok, "storage")) {
+                has_storage = true;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p >= '0' && *p <= '9') {
+                    part = 0;
+                    while (*p >= '0' && *p <= '9') { part = part * 10 + (*p - '0'); p++; }
+                }
+            } else if (kw(tok, "NET") || kw(tok, "net") ||
+                       kw(tok, "NETWORK") || kw(tok, "network")) {
+                has_net = true;
+            } else if (kw(tok, "HID") || kw(tok, "hid")) {
+                has_hid = true;
+            }
+        }
+        if (has_storage) {
+            out[n].kind = DUCKY_SPECIAL; out[n].key = 0; out[n].mods = 0;
+            out[n].text[0] = 0;
+            if (part >= 0 && part < 4) {
+                out[n].special = DSP_ATTACKMODE_STORAGE_SEL;
+                out[n].part_idx = (int8_t)part;
+            } else {
+                out[n].special = DSP_ATTACKMODE_STORAGE;
+                out[n].part_idx = -1;
+            }
+            n++;
+        }
+        if (has_net && n < max) {
+            out[n].kind = DUCKY_SPECIAL; out[n].special = DSP_ATTACKMODE_NET;
+            out[n].key = 0; out[n].mods = 0; out[n].text[0] = 0;
+            n++;
+        }
+        if (!has_storage && !has_net && !has_hid) has_hid = true;
+        if (has_hid && n < max) {
+            out[n].kind = DUCKY_SPECIAL; out[n].special = DSP_ATTACKMODE_HID;
+            out[n].key = 0; out[n].mods = 0; out[n].text[0] = 0;
+            n++;
+        }
+        return n ? n : 1;
     }
     if (kw(cmd, "EXFIL")) {
         out[0].kind = DUCKY_SPECIAL; out[0].special = DSP_EXFIL;

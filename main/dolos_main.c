@@ -731,6 +731,7 @@ static void payload_task(void *arg)
     payload_ctx_t ctx = { .abort = &s_abort, .progress = on_progress, .user = NULL,
                           .name = s_payload_name,
                           .layout = s_cfg.layout, .os = s_cfg.os, .dry_run = s_cfg.dry_run,
+                          .allow_net = s_cfg.allow_net,
                           .default_delay = s_cfg.default_delay_ms };
     s_last_lines = payload_run(s_payload, &ctx);
     s_run_done = true;
@@ -812,18 +813,28 @@ void bridge_status_json(char *buf, size_t cap)
     json_str(e_payload, sizeof(e_payload), s_payload_name);
     json_str(e_lint,    sizeof(e_lint),    s_lint_first.msg);
     json_str(e_ssid,    sizeof(e_ssid),    net_wifi_sta_ssid());
+    const char *net_gw = usb_net_gateway_ip();
     snprintf(buf, cap,
         "{\"mode\":\"%s\",\"payload\":\"%s\",\"idx\":%d,\"count\":%d,\"layout\":\"%s\","
         "\"speed\":\"%s\",\"dry\":%s,\"usb\":%s,\"leds\":%d,\"remote_fire\":%s,\"lines\":%d,\"cur\":%d,"
         "\"lint\":%d,\"lint_line\":%d,\"lint_msg\":\"%s\","
-        "\"uplink\":%s,\"uplink_ssid\":\"%s\",\"uplink_ip\":\"%s\"}",
+        "\"uplink\":%s,\"uplink_ssid\":\"%s\",\"uplink_ip\":\"%s\","
+        "\"storage_part\":%d,\"storage_images\":%d,\"storage_shared\":%s,\"storage_wrote\":%s,"
+        "\"net_active\":%s,\"net_ip\":\"%s\","
+        "\"encrypted\":%s}",
         mode_str(s_mode), e_payload, s_sel + 1, s_npayloads > 0 ? s_npayloads : 1,
         layout_name(s_cfg.layout), speed_name(s_cfg.speed), s_cfg.dry_run ? "true" : "false",
         (!s_flash_mode && usb_hid_mounted()) ? "true" : "false", s_flash_mode ? 0 : usb_hid_leds(),
         g_remote_fire_enabled ? "true" : "false", s_total_lines, s_cur_line,
         s_lint_problems, s_lint_first.line, e_lint,
         net_wifi_sta_connected() ? "true" : "false",
-        e_ssid, net_wifi_sta_ip());
+        e_ssid, net_wifi_sta_ip(),
+        usb_msc_partition(), usb_msc_image_count(),
+        usb_msc_exposed() ? "true" : "false",
+        usb_msc_host_wrote() ? "true" : "false",
+        usb_net_is_active() ? "true" : "false",
+        net_gw ? net_gw : "",
+        payload_crypt_ready() ? "true" : "false");
     unlock();
 }
 int bridge_list_payloads(char *out, size_t cap)
@@ -924,14 +935,16 @@ void bridge_settings_json(char *buf, size_t cap)
          * them the Internet-uplink fields could never show what was set: they
          * read back as undefined and rendered blank forever. */
         "\"uplink\":%s,\"uplink_ssid\":\"%s\","
-        "\"bootlog\":%s,\"storage\":%s}",
+        "\"bootlog\":%s,\"storage\":%s,\"allow_net\":%s,\"net_available\":%s}",
         layout_name(s_cfg.layout), os_name(s_cfg.os), speed_name(s_cfg.speed),
         s_cfg.dry_run ? "true" : "false", (unsigned long)s_cfg.default_delay_ms,
         s_cfg.arm_pin[0] ? "true" : "false", ui_lock_key(s_cfg.ui_lock),
         s_cfg.wifi_on ? "true" : "false", s_cfg.remote_fire ? "true" : "false",
         e_ap, s_sd_ok ? "true" : "false",
         s_cfg.sta_on ? "true" : "false", e_up,
-        s_cfg.bootlog ? "true" : "false", s_cfg.msc_enabled ? "true" : "false");
+        s_cfg.bootlog ? "true" : "false", s_cfg.msc_enabled ? "true" : "false",
+        s_cfg.allow_net ? "true" : "false",
+        usb_net_available() ? "true" : "false");
     unlock();
 }
 
@@ -1678,6 +1691,111 @@ static void boot_guard_ok(void)
         nvs_commit(h);
         nvs_close(h);
     }
+}
+
+bool bridge_storage_select(int part)
+{
+    if (usb_msc_exposed()) return false;
+    lock();
+    bool ok = usb_msc_select(part);
+    unlock();
+    return ok;
+}
+int bridge_storage_next(void)
+{
+    if (usb_msc_exposed()) return 0;
+    lock();
+    int cur = usb_msc_partition();
+    int n   = usb_msc_image_count();
+    int next = (n > 0) ? ((cur + 1) % n) : 0;
+    bool ok = usb_msc_select(next);
+    unlock();
+    return ok ? next + 1 : 0;
+}
+bool bridge_net_set(bool on)
+{
+    if (!usb_net_available()) return false;
+    if (on && !s_cfg.allow_net) return false;
+    if (on)  return usb_net_activate();
+    usb_net_deactivate();
+    return true;
+}
+int bridge_encrypt_card(void)
+{
+    if (!payload_crypt_ready()) return -1;
+    if (usb_msc_exposed()) return -1;
+    int enc = 0;
+    DIR *d = opendir("/sdcard");
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 5) continue;
+        bool txt = (strcasecmp(de->d_name + nl - 4, ".txt") == 0);
+        bool dd  = (nl > 3 && strcasecmp(de->d_name + nl - 3, ".dd") == 0);
+        if (!txt && !dd) continue;
+        if (strcasecmp(de->d_name, "DOLOS.CFG") == 0) continue;
+        if (strcasecmp(de->d_name, "DOLOS.LDO") == 0) continue;
+        if (strncasecmp(de->d_name, "DOLOS_AUDIT", 11) == 0) continue;
+
+        char path[280];
+        snprintf(path, sizeof(path), "/sdcard/%s", de->d_name);
+        FILE *fp = fopen(path, "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz <= 0 || sz > 128 * 1024) { fclose(fp); continue; }
+        size_t fsz = (size_t)sz;
+
+        uint8_t hdr[PLFMT_MAGIC_LEN];
+        if (fread(hdr, 1, PLFMT_MAGIC_LEN, fp) == PLFMT_MAGIC_LEN
+            && plfmt_is_encrypted(hdr, PLFMT_MAGIC_LEN)) {
+            fclose(fp); continue;
+        }
+        fseek(fp, 0, SEEK_SET);
+
+        uint8_t *plain = malloc(fsz);
+        uint8_t *enc_buf = malloc(fsz + PLFMT_OVERHEAD);
+        if (!plain || !enc_buf) { free(plain); free(enc_buf); fclose(fp); continue; }
+
+        static uint8_t fbounce[1024];
+        size_t total = 0;
+        while (total < fsz) {
+            size_t chunk = fsz - total;
+            if (chunk > sizeof(fbounce)) chunk = sizeof(fbounce);
+            size_t r = fread(fbounce, 1, chunk, fp);
+            if (r == 0) break;
+            memcpy(plain + total, fbounce, r);
+            total += r;
+        }
+        fclose(fp);
+        if (total != fsz) { free(plain); free(enc_buf); continue; }
+
+        size_t out_len = 0;
+        if (!payload_encrypt(plain, fsz, enc_buf, &out_len)) {
+            free(plain); free(enc_buf); continue;
+        }
+        free(plain);
+
+        fp = fopen(path, "wb");
+        if (fp) {
+            size_t written = 0;
+            while (written < out_len) {
+                size_t chunk = out_len - written;
+                if (chunk > sizeof(fbounce)) chunk = sizeof(fbounce);
+                memcpy(fbounce, enc_buf + written, chunk);
+                fwrite(fbounce, 1, chunk, fp);
+                written += chunk;
+            }
+            fclose(fp);
+            enc++;
+        }
+        free(enc_buf);
+    }
+    closedir(d);
+    lock(); load_selected(); unlock();
+    return enc;
 }
 
 /* Wipe this device back to a clean state: generated console secrets and the

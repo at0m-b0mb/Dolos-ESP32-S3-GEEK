@@ -20,6 +20,7 @@ typedef struct {
     kb_layout_t layout;         /* target keyboard layout            */
     target_os_t os;             /* OS for Unicode "type anything"     */
     bool        dry_run;        /* preview only - never send a key    */
+    bool        allow_net;      /* admin enabled USB network          */
     uint32_t    default_delay;  /* ms between commands (config)       */
 } payload_ctx_t;
 

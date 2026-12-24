@@ -76,4 +76,9 @@ int  usb_msc_image_count(void);
  * it", which is exactly what an engagement log wants to record. */
 bool usb_msc_host_wrote(void);
 
+/* Activity counter: incremented on every host read/write SCSI command while the
+ * window is exposed. Callers can poll it to implement WAIT_FOR_STORAGE_ACTIVITY
+ * and WAIT_FOR_STORAGE_INACTIVITY. */
+uint32_t usb_msc_activity_seq(void);
+
 #endif /* DOLOS_USB_MSC_H */

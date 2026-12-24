@@ -5,7 +5,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O1 -g $(INC)
 DUCKY  := ../../components/ducky/src
 DSRC   := $(DUCKY)/dscript.c $(DUCKY)/ducky.c $(DUCKY)/hid_keymap.c $(DUCKY)/layout.c $(DUCKY)/unicode.c $(DUCKY)/lint.c
 BIN    := ./bin
-SUITES := test_sbuf test_dscript test_keymap test_ducky test_dui test_layout test_config test_auth test_unicode test_lint test_inspect test_loadout test_mbr test_plfmt test_fuzz test_menu test_button
+SUITES := test_sbuf test_dscript test_keymap test_ducky test_dui test_layout test_config test_auth test_unicode test_lint test_inspect test_loadout test_mbr test_plfmt test_fuzz test_menu test_button test_attackmode
 
 .PHONY: all clean portability
 
@@ -72,6 +72,9 @@ $(BIN)/test_mbr:     test_mbr.c     $(DUCKY)/mbr.c | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
 # plfmt.c is pure (string.h only): the encrypted-payload envelope parser.
 $(BIN)/test_plfmt:   test_plfmt.c   $(DUCKY)/plfmt.c | $(BIN)
+	$(CC) $(CFLAGS) $^ -o $@
+# ATTACKMODE extensions: parsing STORAGE N, NET, compound modes, WAIT_FOR_STORAGE.
+$(BIN)/test_attackmode: test_attackmode.c $(DSRC) | $(BIN)
 	$(CC) $(CFLAGS) $^ -o $@
 $(BIN)/test_button:  test_button.c  ../../components/ui/src/button.c | $(BIN)
 	$(CC) $(CFLAGS) $(UIINC) $^ -o $@

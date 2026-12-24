@@ -43,5 +43,16 @@ void bridge_remote_abort(void);
  * displaying the admin password, because it has served its purpose. */
 void bridge_note_console_login(void);
 
+/* Storage image swap (from the console). */
+bool bridge_storage_select(int part);   /* 1-based; false if exposed or bad */
+int  bridge_storage_next(void);         /* returns new 1-based, 0 on fail   */
+
+/* USB network control (from the console). */
+bool bridge_net_set(bool on);           /* arm/disarm; respects allow_net    */
+
+/* Encrypt all plaintext payloads on the card. Returns how many were encrypted,
+ * or -1 on error. */
+int  bridge_encrypt_card(void);
+
 void dolos_factory_reset(void);   /* wipe secrets + config, then restart */
 #endif

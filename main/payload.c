@@ -4,6 +4,7 @@
 #include "dscript.h"
 #include "hid_keys.h"
 #include "usb_msc.h"
+#include "usb_net.h"
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -282,18 +283,44 @@ static void play_actions(const ducky_action_t *a, int n, uint32_t default_delay,
             if (ctx->dry_run) { ilog_note("  [dry] special %u\n", a2->special); continue; }
             switch (a2->special) {
                 case DSP_ATTACKMODE_STORAGE:
-                    /* Hand the shared partition to the host. The firmware stops
-                     * touching the card for as long as this lasts. */
                     if (usb_msc_expose(true))
                         ilog_note("  ATTACKMODE STORAGE: partition %d (%lu MB) exposed\n",
                                   usb_msc_partition(), (unsigned long)usb_msc_size_mb());
                     else
                         ilog_note("  ATTACKMODE STORAGE: no shareable partition on the card\n");
                     break;
+                case DSP_ATTACKMODE_STORAGE_SEL:
+                    usb_msc_expose(false);
+                    if (usb_msc_select(a2->part_idx + 1)) {
+                        usb_msc_expose(true);
+                        ilog_note("  ATTACKMODE STORAGE %d: partition %d (%lu MB) exposed\n",
+                                  a2->part_idx, usb_msc_partition(),
+                                  (unsigned long)usb_msc_size_mb());
+                    } else {
+                        ilog_note("  ATTACKMODE STORAGE %d: partition not usable\n",
+                                  a2->part_idx);
+                    }
+                    break;
+                case DSP_ATTACKMODE_NET:
+                    if (!ctx->allow_net) {
+                        ilog_note("  ATTACKMODE NET: refused (allow_net is off)\n");
+                    } else if (usb_net_activate()) {
+                        ilog_note("  ATTACKMODE NET: network armed (%s)\n",
+                                  usb_net_gateway_ip());
+                    } else {
+                        ilog_note("  ATTACKMODE NET: already active or NCM not available\n");
+                    }
+                    break;
+                case DSP_ATTACKMODE_NET_OFF:
+                    usb_net_deactivate();
+                    ilog_note("  ATTACKMODE NET OFF: network disarmed\n");
+                    break;
                 case DSP_ATTACKMODE_HID:
                 case DSP_ATTACKMODE_OFF:
-                    usb_msc_expose(false);       /* take the card back */
-                    ilog_note("  ATTACKMODE: storage returned to the device\n");
+                    usb_msc_expose(false);
+                    usb_net_deactivate();
+                    ilog_note("  ATTACKMODE %s: storage+net returned to the device\n",
+                              a2->special == DSP_ATTACKMODE_OFF ? "OFF" : "HID");
                     break;
                 case DSP_SAVE_LOCKS:
                     g_saved_leds = usb_hid_leds();
@@ -315,12 +342,43 @@ static void play_actions(const ducky_action_t *a, int n, uint32_t default_delay,
                     g_wait_button = true;
                     while (g_wait_button && !(ctx->abort && *ctx->abort))
                         vTaskDelay(pdMS_TO_TICKS(20));
-                    /* Aborting out of the wait left the flag set, and the UI
-                     * swallows one button event while it is - so the first
-                     * press after a cancelled run did nothing at all. */
                     g_wait_button = false;
                     break;
-                default: break;                  /* accepted, does nothing here */
+                case DSP_WAIT_STORAGE_ACT: {
+                    ilog_note("  WAIT_FOR_STORAGE_ACTIVITY\n");
+                    uint32_t snap = usb_msc_activity_seq();
+                    uint32_t limit = 30000;
+                    uint32_t waited = 0;
+                    while (usb_msc_activity_seq() == snap &&
+                           waited < limit && !(ctx->abort && *ctx->abort)) {
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                        waited += 20;
+                    }
+                    ilog_note("  WAIT_FOR_STORAGE_ACTIVITY -> %s after %lums\n",
+                              waited >= limit ? "TIMED OUT" : "satisfied",
+                              (unsigned long)waited);
+                    break;
+                }
+                case DSP_WAIT_STORAGE_INACT: {
+                    ilog_note("  WAIT_FOR_STORAGE_INACTIVITY\n");
+                    uint32_t quiet = 0;
+                    uint32_t limit = 30000;
+                    uint32_t waited = 0;
+                    uint32_t last = usb_msc_activity_seq();
+                    while (quiet < 500 &&
+                           waited < limit && !(ctx->abort && *ctx->abort)) {
+                        vTaskDelay(pdMS_TO_TICKS(20));
+                        waited += 20;
+                        uint32_t now = usb_msc_activity_seq();
+                        if (now != last) { last = now; quiet = 0; }
+                        else             { quiet += 20; }
+                    }
+                    ilog_note("  WAIT_FOR_STORAGE_INACTIVITY -> %s after %lums\n",
+                              waited >= limit ? "TIMED OUT" : "satisfied",
+                              (unsigned long)waited);
+                    break;
+                }
+                default: break;
             }
             continue;
         }

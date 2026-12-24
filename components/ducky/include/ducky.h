@@ -42,7 +42,12 @@ typedef enum {
     DSP_WAIT_BUTTON,                        /* halt until BOOT is pressed             */
     DSP_BUTTON_ENABLE, DSP_BUTTON_DISABLE,
     DSP_ATTACKMODE_HID, DSP_ATTACKMODE_STORAGE, DSP_ATTACKMODE_OFF,
+    DSP_ATTACKMODE_STORAGE_SEL,             /* ATTACKMODE STORAGE <N>: select partition */
+    DSP_ATTACKMODE_NET,                     /* ATTACKMODE NET: arm the USB network      */
+    DSP_ATTACKMODE_NET_OFF,                 /* network down only (keeps HID/STORAGE)    */
     DSP_SAVE_ATTACKMODE, DSP_RESTORE_ATTACKMODE,
+    DSP_WAIT_STORAGE_ACT,                   /* block until host reads from the drive    */
+    DSP_WAIT_STORAGE_INACT,                 /* block until host stops reading           */
     DSP_EXFIL,                              /* append a value to the loot file         */
     DSP_NOP                                 /* accepted and deliberately does nothing  */
 } ducky_special_t;
@@ -62,6 +67,7 @@ typedef struct {
     uint8_t  wait_mask; /* WAIT: which lock LED (HID_LED_*)           */
     uint8_t  wait_want; /* WAIT: 0=off 1=on 2=change                  */
     uint8_t  special;   /* SPECIAL: ducky_special_t                   */
+    int8_t   part_idx;  /* SPECIAL: partition index for STORAGE_SEL    */
     char     text[40];  /* SPECIAL: EXFIL payload / mode argument      */
 } ducky_action_t;
 

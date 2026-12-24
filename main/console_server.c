@@ -342,7 +342,7 @@ static esp_err_t h_status(httpd_req_t *r)
     auth_session_t *sess = require(r, PERM_VIEW, false);
     if (!sess) return ESP_OK;
     /* Room for the device status plus the session fields spliced in below. */
-    char buf[640];
+    char buf[768];
     bridge_status_json(buf, sizeof(buf));
     /* Splice in how long this session has left, so the console can warn before
      * it logs someone out mid-edit rather than after. Polling status does NOT
@@ -561,6 +561,49 @@ static esp_err_t h_abort(httpd_req_t *r)
     bridge_remote_abort(); reply_json(r, "200 OK", "{\"ok\":1}"); return ESP_OK;
 }
 
+static esp_err_t h_storage_select(httpd_req_t *r)
+{
+    if (!require(r, PERM_RUN, true)) return ESP_OK;
+    char body[16]; int n = httpd_req_recv(r, body, sizeof(body) - 1);
+    if (n <= 0) { reply_json(r, "400 Bad Request", "{\"err\":\"no body\"}"); return ESP_OK; }
+    body[n] = 0;
+    int part = atoi(body);
+    if (bridge_storage_select(part))
+        reply_json(r, "200 OK", "{\"ok\":1}");
+    else
+        reply_json(r, "409 Conflict", "{\"err\":\"select failed (drive exposed?)\"}");
+    return ESP_OK;
+}
+static esp_err_t h_storage_next(httpd_req_t *r)
+{
+    if (!require(r, PERM_RUN, true)) return ESP_OK;
+    int p = bridge_storage_next();
+    char buf[32]; snprintf(buf, sizeof(buf), "{\"part\":%d}", p);
+    reply_json(r, p ? "200 OK" : "409 Conflict", buf);
+    return ESP_OK;
+}
+static esp_err_t h_net(httpd_req_t *r)
+{
+    if (!require(r, PERM_RUN, true)) return ESP_OK;
+    char body[16]; int n = httpd_req_recv(r, body, sizeof(body) - 1);
+    if (n <= 0) { reply_json(r, "400 Bad Request", "{\"err\":\"no body\"}"); return ESP_OK; }
+    body[n] = 0;
+    bool on = (body[0] == '1' || body[0] == 't');
+    if (bridge_net_set(on))
+        reply_json(r, "200 OK", "{\"ok\":1}");
+    else
+        reply_json(r, "409 Conflict", "{\"err\":\"net unavailable or denied\"}");
+    return ESP_OK;
+}
+static esp_err_t h_encrypt(httpd_req_t *r)
+{
+    if (!require(r, PERM_RUN, true)) return ESP_OK;
+    int n = bridge_encrypt_card();
+    char buf[48]; snprintf(buf, sizeof(buf), "{\"encrypted\":%d}", n);
+    reply_json(r, n >= 0 ? "200 OK" : "409 Conflict", buf);
+    return ESP_OK;
+}
+
 extern const char CONSOLE_HTML[] asm("_binary_console_html_start");
 static esp_err_t h_root(httpd_req_t *r)
 {
@@ -605,7 +648,11 @@ static void register_all(httpd_handle_t srv)
     reg(srv, "/api/remotefire", HTTP_POST, h_remotefire);
     reg(srv, "/api/arm",        HTTP_POST, h_arm);
     reg(srv, "/api/abort",      HTTP_POST, h_abort);
-    reg(srv, "/api/factory_reset", HTTP_POST, h_factory_reset);
+    reg(srv, "/api/factory_reset",    HTTP_POST, h_factory_reset);
+    reg(srv, "/api/storage/select",  HTTP_POST, h_storage_select);
+    reg(srv, "/api/storage/next",    HTTP_POST, h_storage_next);
+    reg(srv, "/api/net",             HTTP_POST, h_net);
+    reg(srv, "/api/encrypt",         HTTP_POST, h_encrypt);
 }
 
 static bool g_secure;                 /* true once the console is serving HTTPS */

@@ -12,6 +12,7 @@ static uint32_t s_lba_count;      /* its length, in sectors                  */
 static int      s_part;           /* which partition (1-based), 0 = none     */
 static bool     s_exposed;        /* is the host allowed at it right now?    */
 static bool     s_written;        /* has the host actually written anything? */
+static uint32_t s_activity_seq;   /* bumped on every host read/write          */
 static mbr_part_t s_parts[MBR_PARTS];  /* the whole table, for image swapping */
 static uint64_t   s_cap;               /* card capacity in sectors            */
 
@@ -31,6 +32,7 @@ bool usb_msc_available(void) { return s_card != NULL && s_lba_count > 0; }
 bool usb_msc_exposed(void)   { return s_exposed; }
 int  usb_msc_partition(void) { return s_part; }
 bool usb_msc_host_wrote(void){ return s_written; }
+uint32_t usb_msc_activity_seq(void) { return s_activity_seq; }
 uint32_t usb_msc_size_mb(void)
 {
     return (uint32_t)(((uint64_t)s_lba_count * SECTOR_SZ) / (1024 * 1024));
@@ -173,6 +175,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset,
     uint32_t n = bufsize / SECTOR_SZ;
     if (lba + n > s_lba_count) n = s_lba_count - lba;       /* never read past it */
     if (sdmmc_read_sectors(s_card, buffer, s_lba_start + lba, n) != ESP_OK) return -1;
+    s_activity_seq++;
     return (int32_t)(n * SECTOR_SZ);
 }
 
@@ -188,6 +191,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,
     if (lba + n > s_lba_count) n = s_lba_count - lba;
     if (sdmmc_write_sectors(s_card, buffer, s_lba_start + lba, n) != ESP_OK) return -1;
     s_written = true;
+    s_activity_seq++;
     return (int32_t)(n * SECTOR_SZ);
 }
 
